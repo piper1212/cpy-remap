@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""
+mini_pipeline.py - minimal end-to-end demo: recover a scrambled interpreter's opcode
+numbering BLIND, by running tiny hand-assembled bytecode "gadgets" and watching what
+comes out. The answer key is only opened at the very end, to grade the result.
+
+Run with your stock reference Python:
+    $REF mini_pipeline.py <target-python> <target-magic> [truth.json]
+e.g.
+    $REF mini_pipeline.py ~/builds/p1-s1/bin/python3.10 3901 ~/cpy-remap/testbed/truth/p1-s1.json
+
+Stages (each uses only what earlier stages found):
+    0. every byte value alone      -> unused values crash with "unknown opcode" -> pick one as a TRAP
+    1. every live value + traps    -> which values just "fall through" on an empty stack
+    2. pairs (fall-through, any)   -> the pair that prints our constant = LOAD_CONST + PRINT_EXPR
+    3. templates with a HOLE       -> run each template on the target (hole = unknown value) and on
+                                      stock Python (hole = each known opcode); matching outputs
+                                      = identification ("reference-signature matching")
+"""
+import importlib.util
+import json
+import marshal
+import opcode as stock
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+TARGET, TARGET_MAGIC = sys.argv[1], int(sys.argv[2])
+TRUTH = sys.argv[3] if len(sys.argv) > 3 else None
+REF = sys.executable  # this stock Python is also the reference interpreter
+TARGET_HDR = TARGET_MAGIC.to_bytes(2, "little") + b"\r\n" + bytes(12)
+REF_HDR = importlib.util.MAGIC_NUMBER + bytes(12)
+TMP = tempfile.mkdtemp(prefix="probes_")
+POOL = ThreadPoolExecutor(8)
+NPROBES = [0]
+
+
+# ---------------------------------------------------------------- assembler + runner
+def make_code(instrs, consts=(None,)):
+    """instrs: list of (opcode_byte, arg). Instruction i reports line i+1 in errors."""
+    raw = bytes(b for op, arg in instrs for b in (op, arg))
+    return types.CodeType(0, 0, 0, 0, 64, 0, raw, tuple(consts), (), (), "<probe>", "<module>",
+                          0, bytes([2, 1]) * len(instrs), (), ())
+
+
+def run(instrs, consts=(None,), on="target"):
+    py, hdr = (TARGET, TARGET_HDR) if on == "target" else (REF, REF_HDR)
+    path = os.path.join(TMP, f"{time.perf_counter_ns()}_{os.getpid()}.pyc")
+    with open(path, "wb") as f:
+        f.write(hdr + marshal.dumps(make_code(instrs, consts)))
+    NPROBES[0] += 1
+    try:
+        r = subprocess.run([py, "-I", "-S", path], capture_output=True, timeout=2)
+        return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "", ""
+    finally:
+        os.unlink(path)
+
+
+def signature(res):
+    """Reduce a run to something comparable across interpreters."""
+    rc, out, err = res
+    if rc == "TIMEOUT":
+        return ("TIMEOUT",)
+    if rc < 0:
+        return ("CRASH",)
+    norm = lambda s: re.sub(r"0x[0-9a-f]+", "0x?", s.strip())
+    trap = re.findall(r"XXX lineno: (-?\d+), opcode: \d+", err)
+    last = norm(err.splitlines()[-1]) if err.strip() else ""
+    return (rc, norm(out), last, tuple(trap))
+
+
+def pmap(fn, items):
+    return list(POOL.map(fn, items))
+
+
+# ---------------------------------------------------------------- stage 0: find traps
+def stage0():
+    def probe(v):
+        _, _, err = run([(v, 0)])
+        return v, re.search(rf"XXX lineno: 1, opcode: {v}\b", err) is not None
+    unused = sorted(v for v, u in pmap(probe, range(256)) if u)
+    live = sorted(set(range(256)) - set(unused))
+    return unused, live
+
+
+# ---------------------------------------------------------------- stage 1: fall-through ops
+def stage1(live, T):
+    sled = [(T, 0)] * 4
+
+    def probe(v):
+        _, _, err = run([(v, 0)] + sled)
+        return v, bool(re.search(r"XXX lineno: 2, opcode", err))
+    return sorted(v for v, ok in pmap(probe, live) if ok)
+
+
+# ---------------------------------------------------------------- stage 2: output module
+def stage2(fall, live, T):
+    pairs = [(f, c) for f in fall for c in live if c != f]
+
+    def probe(p):
+        f, c = p
+        _, out, _ = run([(f, 0), (c, 0), (T, 0), (T, 0)], consts=("c0_marker",))
+        return p, out.strip()
+    hits = [p for p, out in pmap(probe, pairs) if out == "'c0_marker'"]
+    # confirm: the right pair prints whatever constant we give it
+    for f, c in hits:
+        _, out, _ = run([(f, 0), (c, 0), (T, 0)], consts=(12345,))
+        if out.strip() == "12345":
+            return f, c
+    raise SystemExit(f"stage 2: no LOAD_CONST/PRINT_EXPR pair found (candidates {hits})")
+
+
+# ---------------------------------------------------------------- stage 3: signature matching
+PAD = ["p0", "p1", "p2", "p3"]
+TEMPLATES = {
+    # name: (operand constants pushed before the hole, how many results to print)
+    "bin_values": ([13, 6], 1),        # distinct numeric result per arithmetic op
+    "bin_errors": ([1, None], 1),      # TypeError text names the operator: '+' vs '+='
+    "unary_str": (["s"], 1),           # 'bad operand type for unary -'
+    "unary_int": ([5], 1),
+    "stack_dump": (["a", "b", "c", "d"], 4),   # shows how the op rearranged the stack
+}
+
+
+def template(hole, LC, PE, T, operands, nprint):
+    consts = PAD + operands
+    instrs = [(LC, i) for i in range(len(consts))] + [(hole, 0)] + [(PE, 0)] * nprint + [(T, 0)] * 2
+    return instrs, consts
+
+
+def sig_vector(hole, LC, PE, T, on):
+    return tuple(signature(run(*template(hole, LC, PE, T, ops, n), on=on))
+                 for ops, n in TEMPLATES.values())
+
+
+def stage3(live, LC, PE, T):
+    # reference: stock numbering, every opcode in the hole
+    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"]
+    sT = next(v for v in range(256) if stock.opname[v].startswith("<"))
+    names = [n for n in stock.opmap if n not in ("LOAD_CONST", "PRINT_EXPR")]
+    ref_sigs = dict(zip(names, pmap(lambda n: sig_vector(stock.opmap[n], sLC, sPE, sT, "ref"), names)))
+    by_sig = defaultdict(list)
+    for n, s in ref_sigs.items():
+        by_sig[s].append(n)
+    # target: every unknown live value in the hole
+    unknown = [v for v in live if v not in (LC, PE)]
+    tgt_sigs = dict(zip(unknown, pmap(lambda v: sig_vector(v, LC, PE, T, "target"), unknown)))
+    found, ambiguous = {}, {}
+    for v, s in tgt_sigs.items():
+        cands = by_sig.get(s, [])
+        if len(cands) == 1:
+            found[v] = cands[0]
+        elif cands:
+            ambiguous[v] = cands
+    # only keep identifications whose signature is unique on both sides (bijection)
+    counts = defaultdict(int)
+    for n in found.values():
+        counts[n] += 1
+    found = {v: n for v, n in found.items() if counts[n] == 1}
+    return found, ambiguous
+
+
+# ---------------------------------------------------------------- main
+def main():
+    t0 = time.perf_counter()
+    unused, live = stage0()
+    T = unused[0]
+    print(f"[stage 0] {len(live)} live values, {len(unused)} unused; trap = {T}")
+
+    fall = stage1(live, T)
+    print(f"[stage 1] {len(fall)} values fall through on an empty stack: {fall}")
+
+    LC, PE = stage2(fall, live, T)
+    recovered = {LC: "LOAD_CONST", PE: "PRINT_EXPR"}
+    print(f"[stage 2] LOAD_CONST = {LC}, PRINT_EXPR = {PE}")
+
+    found, ambiguous = stage3(live, LC, PE, T)
+    recovered.update(found)
+    print(f"[stage 3] {len(found)} more identified by signature matching; {len(ambiguous)} values in tie groups")
+    print(f"done: {len(recovered)}/{len(live)} opcodes recovered, {NPROBES[0]} probes, {time.perf_counter()-t0:.1f}s")
+
+    if TRUTH:
+        truth = {int(k): v for k, v in json.load(open(TRUTH))["map"].items()}
+        right = [v for v, n in recovered.items() if truth.get(v) == n]
+        wrong = {v: (n, truth.get(v)) for v, n in recovered.items() if truth.get(v) != n}
+        print(f"\nGRADE vs {os.path.basename(TRUTH)}: {len(right)} correct, {len(wrong)} wrong, "
+              f"{len(live) - len(recovered)} not yet recovered")
+        if wrong:
+            print("  wrong (guessed, actual):", wrong)
+        print("  recovered:", ", ".join(sorted(recovered.values())))
+
+
+if __name__ == "__main__":
+    main()
