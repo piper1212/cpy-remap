@@ -373,6 +373,151 @@ def recover_fast_ops(live, T, recovered):
 
     return {}
 
+def recover_delete_fast(live, T, recovered):
+
+    opmap = {
+        name: v for v, name in recovered.items()
+    }
+
+    # Ensure required opcodes have been recovered
+    required = ("LOAD_CONST", "PRINT_EXPR", "STORE_FAST", "LOAD_FAST")
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    if "DELETE_FAST" in opmap:
+        return {}
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+    SF = opmap["STORE_FAST"]
+    LF = opmap["LOAD_FAST"]
+
+    consts = (42, 99)
+    varnames = ("x", "y")
+
+    confirmed = []
+
+    for DF in unknown:
+
+        tests = [
+            # Test 1: Delete initialized x
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (DF, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "",
+                "UnboundLocalError: local variable 'x' referenced before assignment",
+                False
+            ),
+
+            # Test 2: Delete initialized y
+            (
+                [
+                    (LC, 1),
+                    (SF, 1),
+                    (DF, 1),
+                    (LF, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "",
+                "UnboundLocalError: local variable 'y' referenced before assignment",
+                False
+            ),
+
+            # Test 3: Deleting x does not affect y
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (LC, 1),
+                    (SF, 1),
+                    (DF, 0),
+                    (LF, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "99",
+                "SystemError: unknown opcode",
+                True
+            ),
+
+            # Test 4: Delete an unbound variable
+            (
+                [
+                    (DF, 0),
+                    (T, 0)
+                ],
+                "",
+                "UnboundLocalError: local variable 'x' referenced before assignment",
+                False
+            ),
+
+            # Test 5: Delete and reassign x
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (DF, 0),
+                    (LC, 1),
+                    (SF, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "99",
+                "SystemError: unknown opcode",
+                True
+            )
+        ]
+
+        passed = True
+
+        for instrs, expected_out, expected_err, expect_trap in tests:
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=consts,
+                varnames=varnames,
+                on="target"
+            )
+
+            reached_trap = bool(
+                re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            )
+
+            if not (
+                rc == 1
+                and stdout.strip() == expected_out
+                and stderr.strip().endswith(expected_err)
+                and reached_trap == expect_trap
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(DF)
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "DELETE_FAST"
+        }
+
+    return {}
 
 # ---------------------------------------------------------------- diego stage
 
@@ -381,6 +526,7 @@ def diego_stage(live, T, recovered):
     before = len(recovered)
 
     recovered.update(recover_fast_ops(live, T, recovered))
+    recovered.update(recover_delete_fast(live, T, recovered))
 
     print(f"[diego stage] {len(recovered) - before} more identified")
 
