@@ -202,7 +202,7 @@ def stage3(live, LC, PE, T):
     found = {v: n for v, n in found.items() if counts[n] == 1}
     return found, ambiguous
 
-def diego_stage(live, T, recovered):
+def recover_fast_ops(live, T, recovered):
 
     opmap = {
         name: v for v, name in recovered.items()
@@ -213,33 +213,38 @@ def diego_stage(live, T, recovered):
         if v not in recovered
     ]
 
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+
     consts = (42, 99)
     varnames = ("x", "y")
+
+    # --------------------------------------------------
+    # Candidate discovery
+    # --------------------------------------------------
 
     if DEV_MODE and os.path.exists(CANDIDATE_CACHE):
 
         with open(CANDIDATE_CACHE, "r") as f:
             candidates = [tuple(pair) for pair in json.load(f)]
 
-        print(f"[DEV MODE] Loaded {CANDIDATE_CACHE}")
-
     else:
 
         candidates = []
 
-        for guess_STORE_FAST in unknown:
-            for guess_LOAD_FAST in unknown:
+        for SF in unknown:
+            for LF in unknown:
 
-                if guess_STORE_FAST == guess_LOAD_FAST:
+                if SF == LF:
                     continue
 
                 instrs = [
-                    (opmap["LOAD_CONST"], 0),
-                    (guess_STORE_FAST, 0),
-                    (opmap["LOAD_CONST"], 1),
-                    (guess_LOAD_FAST, 0),
-                    (opmap["PRINT_EXPR"], 0),
-                    (opmap["PRINT_EXPR"], 0),
+                    (LC, 0),
+                    (SF, 0),
+                    (LC, 1),
+                    (LF, 0),
+                    (PE, 0),
+                    (PE, 0),
                     (T, 0)
                 ]
 
@@ -251,23 +256,133 @@ def diego_stage(live, T, recovered):
                 )
 
                 if stdout.strip() == "42\n99":
-                    candidates.append(
-                        (guess_STORE_FAST, guess_LOAD_FAST)
-                    )
+                    candidates.append((SF, LF))
 
-                    print(
-                        f"Potential STORE_FAST={guess_STORE_FAST}, "
-                        f"LOAD_FAST={guess_LOAD_FAST}"
-                    )
-
-        # Cache candidate pairs
         with open(CANDIDATE_CACHE, "w") as f:
             json.dump(candidates, f, indent=4)
 
-        print(f"[CACHE] Saved {CANDIDATE_CACHE}")
+    # --------------------------------------------------
+    # Candidate confirmation
+    # --------------------------------------------------
 
-    print("Candidates:", candidates)
+    confirmed = []
 
+    for SF, LF in candidates:
+
+        tests = [
+            # Test 1: Different constants
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (LC, 1),
+                    (LF, 0),
+                    (PE, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                ("hello", "world"),
+                "'hello'\n'world'"
+            ),
+
+            # Test 2: Different local indices
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (LC, 1),
+                    (SF, 1),
+                    (LF, 0),
+                    (PE, 0),
+                    (LF, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (42, 99),
+                "42\n99"
+            ),
+
+            # Test 3: Overwriting local variables
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (LC, 1),
+                    (SF, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (42, 99),
+                "99"
+            ),
+
+            # Test 4: Repeated loading
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (42,),
+                "42\n42"
+            )
+        ]
+
+        passed = True
+
+        for instrs, test_consts, expected in tests:
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=test_consts,
+                varnames=varnames,
+                on="target"
+            )
+
+            if not (
+                stdout.strip() == expected
+                and rc == 1
+                and re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append((SF, LF))
+
+    # --------------------------------------------------
+    # Return uniquely identified opcodes
+    # --------------------------------------------------
+
+    if len(confirmed) == 1:
+
+        SF, LF = confirmed[0]
+
+        return {
+            SF: "STORE_FAST",
+            LF: "LOAD_FAST"
+        }
+
+    return {}
+
+
+# ---------------------------------------------------------------- diego stage
+
+def diego_stage(live, T, recovered):
+
+    before = len(recovered)
+
+    recovered.update(recover_fast_ops(live, T, recovered))
+
+    print(f"[diego stage] {len(recovered) - before} more identified")
 
 # ---------------------------------------------------------------- main
 def main():
