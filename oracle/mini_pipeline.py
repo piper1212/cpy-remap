@@ -39,21 +39,39 @@ REF_HDR = importlib.util.MAGIC_NUMBER + bytes(12)
 TMP = tempfile.mkdtemp(prefix="probes_")
 POOL = ThreadPoolExecutor(8)
 NPROBES = [0]
-
+DEV_MODE = os.getenv("DEV_MODE") == "1"
+CACHE_FILE = f"stage3_cache_{TARGET_MAGIC}.json"
+CANDIDATE_CACHE = f"diego_cache_{TARGET_MAGIC}.json"
 
 # ---------------------------------------------------------------- assembler + runner
-def make_code(instrs, consts=(None,)):
-    """instrs: list of (opcode_byte, arg). Instruction i reports line i+1 in errors."""
+def make_code(instrs, consts=(None,), varnames=()):
     raw = bytes(b for op, arg in instrs for b in (op, arg))
-    return types.CodeType(0, 0, 0, 0, 64, 0, raw, tuple(consts), (), (), "<probe>", "<module>",
-                          0, bytes([2, 1]) * len(instrs), (), ())
+
+    return types.CodeType(
+        0,                          # argcount
+        0,                          # posonlyargcount
+        0,                          # kwonlyargcount
+        len(varnames),              # nlocals
+        64,                         # stacksize
+        0,                          # flags
+        raw,                        # bytecode
+        tuple(consts),              # constant table
+        (),                         # names
+        tuple(varnames),            # local variable names
+        "<probe>",                  # filename
+        "<module>",                 # code object name
+        0,                          # firstlineno
+        bytes([2, 1]) * len(instrs), # linetable
+        (),                         # freevars
+        ()                          # cellvars
+    )
 
 
-def run(instrs, consts=(None,), on="target"):
+def run(instrs, consts=(None,), on="target", varnames=()):    
     py, hdr = (TARGET, TARGET_HDR) if on == "target" else (REF, REF_HDR)
     path = os.path.join(TMP, f"{time.perf_counter_ns()}_{os.getpid()}.pyc")
     with open(path, "wb") as f:
-        f.write(hdr + marshal.dumps(make_code(instrs, consts)))
+        f.write(hdr + marshal.dumps(make_code(instrs, consts, varnames)))
     NPROBES[0] += 1
     try:
         r = subprocess.run([py, "-I", "-S", path], capture_output=True, timeout=2)
@@ -137,8 +155,25 @@ def template(hole, LC, PE, T, operands, nprint):
 
 
 def sig_vector(hole, LC, PE, T, on):
-    return tuple(signature(run(*template(hole, LC, PE, T, ops, n), on=on))
-                 for ops, n in TEMPLATES.values())
+    signatures = []
+
+    for operands, nprint in TEMPLATES.values():
+
+        # 1. Construct instructions
+        instrs, consts = template(
+            hole, LC, PE, T, operands, nprint
+        )
+
+        # 2. Execute instructions
+        result = run(instrs, consts, on=on)
+
+        # 3. Analyze output
+        sig = signature(result)
+
+        # 4. Save the result
+        signatures.append(sig)
+
+    return tuple(signatures)
 
 
 def stage3(live, LC, PE, T):
@@ -167,24 +202,113 @@ def stage3(live, LC, PE, T):
     found = {v: n for v, n in found.items() if counts[n] == 1}
     return found, ambiguous
 
+def diego_stage(live, T, recovered):
+
+    opmap = {
+        name: v for v, name in recovered.items()
+    }
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    consts = (42, 99)
+    varnames = ("x", "y")
+
+    if DEV_MODE and os.path.exists(CANDIDATE_CACHE):
+
+        with open(CANDIDATE_CACHE, "r") as f:
+            candidates = [tuple(pair) for pair in json.load(f)]
+
+        print(f"[DEV MODE] Loaded {CANDIDATE_CACHE}")
+
+    else:
+
+        candidates = []
+
+        for guess_STORE_FAST in unknown:
+            for guess_LOAD_FAST in unknown:
+
+                if guess_STORE_FAST == guess_LOAD_FAST:
+                    continue
+
+                instrs = [
+                    (opmap["LOAD_CONST"], 0),
+                    (guess_STORE_FAST, 0),
+                    (opmap["LOAD_CONST"], 1),
+                    (guess_LOAD_FAST, 0),
+                    (opmap["PRINT_EXPR"], 0),
+                    (opmap["PRINT_EXPR"], 0),
+                    (T, 0)
+                ]
+
+                rc, stdout, stderr = run(
+                    instrs,
+                    consts=consts,
+                    varnames=varnames,
+                    on="target"
+                )
+
+                if stdout.strip() == "42\n99":
+                    candidates.append(
+                        (guess_STORE_FAST, guess_LOAD_FAST)
+                    )
+
+                    print(
+                        f"Potential STORE_FAST={guess_STORE_FAST}, "
+                        f"LOAD_FAST={guess_LOAD_FAST}"
+                    )
+
+        # Cache candidate pairs
+        with open(CANDIDATE_CACHE, "w") as f:
+            json.dump(candidates, f, indent=4)
+
+        print(f"[CACHE] Saved {CANDIDATE_CACHE}")
+
+    print("Candidates:", candidates)
+
 
 # ---------------------------------------------------------------- main
 def main():
     t0 = time.perf_counter()
-    unused, live = stage0()
-    T = unused[0]
-    print(f"[stage 0] {len(live)} live values, {len(unused)} unused; trap = {T}")
 
-    fall = stage1(live, T)
-    print(f"[stage 1] {len(fall)} values fall through on an empty stack: {fall}")
+    if DEV_MODE:
+        with open(CACHE_FILE, "r") as f:
+            cache = json.load(f)
 
-    LC, PE = stage2(fall, live, T)
-    recovered = {LC: "LOAD_CONST", PE: "PRINT_EXPR"}
-    print(f"[stage 2] LOAD_CONST = {LC}, PRINT_EXPR = {PE}")
+        live = cache["live"]
+        T = cache["T"]
+        recovered = {int(v): n for v, n in cache["recovered"].items()}
 
-    found, ambiguous = stage3(live, LC, PE, T)
-    recovered.update(found)
-    print(f"[stage 3] {len(found)} more identified by signature matching; {len(ambiguous)} values in tie groups")
+        print(f"[DEV MODE] Loaded {CACHE_FILE}")
+
+    else:
+        unused, live = stage0()
+        T = unused[0]
+        print(f"[stage 0] {len(live)} live values, {len(unused)} unused; trap = {T}")
+
+        fall = stage1(live, T)
+        print(f"[stage 1] {len(fall)} values fall through on an empty stack: {fall}")
+
+        LC, PE = stage2(fall, live, T)
+        recovered = {LC: "LOAD_CONST", PE: "PRINT_EXPR"}
+        print(f"[stage 2] LOAD_CONST = {LC}, PRINT_EXPR = {PE}")
+
+        found, ambiguous = stage3(live, LC, PE, T)
+        recovered.update(found)
+        print(f"[stage 3] {len(found)} more identified by signature matching; {len(ambiguous)} values in tie groups")
+
+        # Cache intermediate results for development
+        with open(CACHE_FILE, "w") as f:
+            json.dump({
+                "live": live,
+                "T": T,
+                "recovered": recovered
+            }, f, indent=4)
+
+    diego_stage(live, T, recovered)
+
     print(f"done: {len(recovered)}/{len(live)} opcodes recovered, {NPROBES[0]} probes, {time.perf_counter()-t0:.1f}s")
 
     if TRUTH:
