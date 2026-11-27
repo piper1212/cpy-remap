@@ -9,8 +9,29 @@ index 10 onwards: traps (relative jump lands at 6 + 9 = 15)
 
 run once w/ True, once w/ False to see which condition makes it jump
 
-"JUMP_FORWARD", "JUMP_ABSOLUTE", "POP_JUMP_IF_TRUE",
-"POP_JUMP_IF_FALSE", "JUMP_IF_TRUE_OR_POP", "JUMP_IF_FALSE_OR_POP"
+JUMP_FORWARD, JUMP_ABSOLUTE, POP_JUMP_IF_TRUE, POP_JUMP_IF_FALSE, JUMP_IF_TRUE_OR_POP, JUMP_IF_FALSE_OR_POP
+
+unconditional jumps
+JUMP_FORWARD(delta) - increments bytecode counter by delta, skips forward over block of instructions. (used at end of if block to skip else block)
+JUMP_ABSOLUTE(target) - sets bytecode counter directly to target. (often used at end of while loop to jump back to condition check)
+
+conditional jumps (always pop)
+POP_JUMP_IF_TRUE(target) - pops top item on stack. if it's truthy, jump to target, else continue to next instruction
+POP_JUMP_IF_FALSE(target) - pops top item on stack. if falsy, jump to target
+
+conditional jumps (keep on stack maybe) (these are designed fo rPython's boolean "and" and "or" operators, which return one of the actual operands rather than just True or False. they decide whether to leave top item on stack or pop it based on whether shor-circuiting happens )
+JUMP_IF_TRUE_OR_POP(target) - used for or. if top item on stack truthy, leaves on stack and jump to target (short circuits the or)
+                                if top item on stack falsy, pop TOS and continue to evaluate right hand side of or
+JUMP_IF_FALSE_OR_PoP(target) - used for and. same as above but opposite (if TOS falsy, jump to target which short circuits)
+
+in the jump part of this code, each jump gets the same program, run twice, once w/ True on top of stack and once with False. 
+diagram:
+index: 0  1  2  3              4            5         6  7  8        9           10 ... 15 ... 23
+       pad pad pad pad     True/False   HOLE(arg 9)    trapx3     PRINT_EXPR       traps
+stack before the hole (top on the right): p0 p1 p2 p3 True/False
+
+if it fell through to  6, trap, so not a jump
+if it landed on 9, PRINT_EXPR prints top of stack, then the trap at 10 reports line 11. if jump kept the True/False, prints True/False. if jump popped it, prints the pad underneath which is "p3"
 """
 
 import opcode as stock
@@ -72,7 +93,7 @@ def run_control_flow_stage(recovered, live, T, run, signature, pmap):
     
     # extra check
     # keep only names claimed once
-    claimed = defaultdict(int)                            # name -> how many numbers claimed it (new keys start at 0)
-    for n in found_opcode_to_opname.values():                              # count every claim
+    claimed = defaultdict(int)    # name -> how many numbers claimed it (new keys start at 0)
+    for n in found_opcode_to_opname.values():    # count every claim
         claimed[n] += 1
     return {v: n for v, n in found_opcode_to_opname.items() if claimed[n] == 1} 
