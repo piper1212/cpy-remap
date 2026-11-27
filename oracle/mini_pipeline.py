@@ -31,6 +31,8 @@ import types
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+import control_flow_instructions # for jump stage
+
 TARGET, TARGET_MAGIC = sys.argv[1], int(sys.argv[2])
 TRUTH = sys.argv[3] if len(sys.argv) > 3 else None
 REF = sys.executable  # this stock Python is also the reference interpreter
@@ -421,6 +423,11 @@ def main():
                 "T": T,
                 "recovered": recovered
             }, f, indent=4)
+
+    # jump stage  
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
+    print(f"[jump stage] {len(recovered) - before} more identified")
 
     diego_stage(live, T, recovered)
 
