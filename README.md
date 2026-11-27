@@ -2,7 +2,7 @@
 
 This project builds CPython 3.10 interpreters with scrambled opcode numbers. It then recovers the numbering **blind**: it runs tiny hand-assembled bytecode "gadgets" and watches what the interpreter does. The answer key (`truth.json`) is only used at the end, to grade the result.
 
-Works on **Linux** (tested on Ubuntu 24.04 arm64 / OrbStack) and **macOS** (Apple Silicon, Homebrew).
+Tested for Linux Ubuntu, not yet tested for Apple
 
 ---
 
