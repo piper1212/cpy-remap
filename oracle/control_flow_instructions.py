@@ -1,4 +1,53 @@
 """
+reoccuring code 
+"""
+import opcode as stock
+from collections import defaultdict
+
+
+# takes in recovered: {value: name} for known opcodes so far and returns {value: name} for the newly found ones
+def run_stage(recovered, live, T, run, signature, pmap, fingerprint_function, NAMES):
+
+    # get recovered scrambled opcodes
+    known_names = set(recovered.values())  
+    name_to_opcode = {n: v for v, n in recovered.items()}  # flip dict
+    LC, PE = name_to_opcode["LOAD_CONST"], name_to_opcode["PRINT_EXPR"]
+
+    # get stock opcodes
+    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"] 
+    sT = next(v for v in range(256) if stock.opname[v].startswith("<")) # get normal python trap (first unused number, its opname shows "<0>" bc that shows unused)
+
+    # get reference (normal Python)
+    names = [n for n in stock.opmap if n not in known_names] # opcodes that haven't been uncovered yet
+    ref = dict(zip(names, pmap(lambda n: fingerprint_function(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))   # name's NORMAL number in the hole, on normal Python
+    # ref contains name to fingerprint
+    ref_fingerprint_to_opname = defaultdict(list)
+    for name, fingerprint in ref.items():
+        ref_fingerprint_to_opname[fingerprint].append(name)
+    
+    # get scrambled
+    unknown = [v for v in live if v not in recovered] # scrambled numbers not identified yet
+    target_opcode_to_fingerprint = dict(zip(unknown, pmap(                         
+        lambda v: fingerprint_function(v, LC, PE, T, "target", run, signature), unknown))) 
+    
+    # find opcodes
+    found_opcode_to_opname = {}
+    for opcode, fingerprint in target_opcode_to_fingerprint.items():
+        candidates = ref_fingerprint_to_opname.get(fingerprint, [])  #fingerprint_function added
+        if len(candidates) == 1 and candidates[0] in NAMES:
+            found_opcode_to_opname[opcode] = candidates[0]
+    
+    # extra check
+    # keep only names claimed once
+    claimed = defaultdict(int)    # name -> how many numbers claimed it (new keys start at 0)
+    for n in found_opcode_to_opname.values():    # count every claim
+        claimed[n] += 1
+    return {v: n for v, n in found_opcode_to_opname.items() if claimed[n] == 1} 
+
+
+
+
+"""
 # Need to show where execution landed after the hole
 index 0-3: LOAD_CONST pad (so pops don't hit an empty stack)
 index 4: LOAD_CONST True/False (condition the jump looks at)
@@ -34,8 +83,6 @@ if it fell through to  6, trap, so not a jump
 if it landed on 9, PRINT_EXPR prints top of stack, then the trap at 10 reports line 11. if jump kept the True/False, prints True/False. if jump popped it, prints the pad underneath which is "p3"
 """
 
-import opcode as stock
-from collections import defaultdict
 
 HOLE_AT = 5 # index of hole
 TARGET = 9 # absolute landing spot, holds PRINT_EXpR
@@ -58,45 +105,6 @@ def get_jump_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
     #to build the program, * unpacks (instrs, consts) into run's two arguments, then execute run() with those unpacked values, and pass return values in signature()
     # signature() reduces the run to tuple of (exit code, output, last error, trap line)
 
-
-# takes in recovered: {value: name} for known opcodes so far and returns {value: name} for the newly found ones
-def run_control_flow_stage(recovered, live, T, run, signature, pmap):
-
-    # get recovered scrambled opcodes
-    known_names = set(recovered.values())  
-    name_to_opcode = {n: v for v, n in recovered.items()}  # flip dict
-    LC, PE = name_to_opcode["LOAD_CONST"], name_to_opcode["PRINT_EXPR"]
-
-    # get stock opcodes
-    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"] 
-    sT = next(v for v in range(256) if stock.opname[v].startswith("<")) # get normal python trap (first unused number, its opname shows "<0>" bc that shows unused)
-
-    # get reference (normal Python)
-    names = [n for n in stock.opmap if n not in known_names] # opcodes that haven't been uncovered yet
-    ref = dict(zip(names, pmap(lambda n: get_jump_fingerprint(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))   # name's NORMAL number in the hole, on normal Python
-    # ref contains name to fingerprint
-    ref_fingerprint_to_opname = defaultdict(list)
-    for name, fingerprint in ref.items():
-        ref_fingerprint_to_opname[fingerprint].append(name)
-    
-    # get scrambled
-    unknown = [v for v in live if v not in recovered] # scrambled numbers not identified yet
-    target_opcode_to_fingerprint = dict(zip(unknown, pmap(                         
-        lambda v: get_jump_fingerprint(v, LC, PE, T, "target", run, signature), unknown))) 
-    
-    # find opcodes
-    found_opcode_to_opname = {}
-    for opcode, fingerprint in target_opcode_to_fingerprint.items():
-        candidates = ref_fingerprint_to_opname.get(fingerprint, []) 
-        if len(candidates) == 1 and candidates[0] in JUMP_NAMES:
-            found_opcode_to_opname[opcode] = candidates[0]
-    
-    # extra check
-    # keep only names claimed once
-    claimed = defaultdict(int)    # name -> how many numbers claimed it (new keys start at 0)
-    for n in found_opcode_to_opname.values():    # count every claim
-        claimed[n] += 1
-    return {v: n for v, n in found_opcode_to_opname.items() if claimed[n] == 1} 
 
 
 
@@ -134,39 +142,6 @@ def get_match_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
                  for subject in ({}, [1]))              # once with a dict, once with a list
 
 
-def run_match_stage(recovered, live, T, run, signature, pmap):
-    known_names = set(recovered.values())
-    name_to_opcode = {n: v for v, n in recovered.items()}
-    LC, PE = name_to_opcode["LOAD_CONST"], name_to_opcode["PRINT_EXPR"]
-    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"]
-    sT = next(v for v in range(256) if stock.opname[v].startswith("<"))
-
-    # reference: every unknown name on normal Python
-    names = [n for n in stock.opmap if n not in known_names]
-    ref = dict(zip(names, pmap(lambda n: get_match_fingerprint(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))
-    ref_fingerprint_to_opname = defaultdict(list)
-    for name, fingerprint in ref.items():
-        ref_fingerprint_to_opname[fingerprint].append(name)
-
-    # target: every unknown number on scrambled Python
-    unknown = [v for v in live if v not in recovered]
-    target_opcode_to_fingerprint = dict(zip(unknown, pmap(
-        lambda v: get_match_fingerprint(v, LC, PE, T, "target", run, signature), unknown)))
-
-    # match: exactly one candidate, and it's a MATCH opcode
-    found = {}
-    for opcode, fingerprint in target_opcode_to_fingerprint.items():
-        candidates = ref_fingerprint_to_opname.get(fingerprint, [])
-        if len(candidates) == 1 and candidates[0] in MATCH_NAMES:
-            found[opcode] = candidates[0]
-
-    # keep only names claimed once
-    claimed = defaultdict(int)
-    for n in found.values():
-        claimed[n] += 1
-    return {v: n for v, n in found.items() if claimed[n] == 1}
-
-
 
 """
 DICT_UPDATE and DICT_MERGE are stack operations used to combine mappings into a dictionary
@@ -191,35 +166,3 @@ def get_dict_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
     return tuple(signature(run(*build_dict_program(hole, second, LC, PE, T), on=ref_or_target_str))
                  for second in ({"a": 2}, {"b": 2}))      # once with a duplicate key, once without
 
-
-def run_dict_stage(recovered, live, T, run, signature, pmap):
-    known_names = set(recovered.values())
-    name_to_opcode = {n: v for v, n in recovered.items()}
-    LC, PE = name_to_opcode["LOAD_CONST"], name_to_opcode["PRINT_EXPR"]
-    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"]
-    sT = next(v for v in range(256) if stock.opname[v].startswith("<"))
-
-    # reference: every unknown name on normal Python
-    names = [n for n in stock.opmap if n not in known_names]
-    ref = dict(zip(names, pmap(lambda n: get_dict_fingerprint(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))
-    ref_fingerprint_to_opname = defaultdict(list)
-    for name, fingerprint in ref.items():
-        ref_fingerprint_to_opname[fingerprint].append(name)
-
-    # target: every unknown number on scrambled Python
-    unknown = [v for v in live if v not in recovered]
-    target_opcode_to_fingerprint = dict(zip(unknown, pmap(
-        lambda v: get_dict_fingerprint(v, LC, PE, T, "target", run, signature), unknown)))
-
-    # match: exactly one candidate, and it's a DICT opcode
-    found = {}
-    for opcode, fingerprint in target_opcode_to_fingerprint.items():
-        candidates = ref_fingerprint_to_opname.get(fingerprint, [])
-        if len(candidates) == 1 and candidates[0] in DICT_NAMES:
-            found[opcode] = candidates[0]
-
-    # keep only names claimed once
-    claimed = defaultdict(int)
-    for n in found.values():
-        claimed[n] += 1
-    return {v: n for v, n in found.items() if claimed[n] == 1}
