@@ -437,6 +437,11 @@ def main():
     recovered.update(control_flow_instructions.run_match_stage(recovered, live, T, run, signature, pmap))
     print(f"[match stage] {len(recovered) - before} more identified")
 
+    # dict stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_dict_stage(recovered, live, T, run, signature, pmap))
+    print(f"[dict stage] {len(recovered) - before} more identified")
+
     diego_stage(live, T, recovered)
 
     print(f"done: {len(recovered)}/{len(live)} opcodes recovered, {NPROBES[0]} probes, {time.perf_counter()-t0:.1f}s")
