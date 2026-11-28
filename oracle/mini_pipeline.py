@@ -415,6 +415,9 @@ def main():
         found, ambiguous = stage3(live, LC, PE, T)
         recovered.update(found)
         print(f"[stage 3] {len(found)} more identified by signature matching; {len(ambiguous)} values in tie groups")
+        #debugging:
+        for v, cands in ambiguous.items():
+            print(f"  tie: {v} could be {cands}")
 
         # Cache intermediate results for development
         with open(CACHE_FILE, "w") as f:
@@ -428,6 +431,11 @@ def main():
     before = len(recovered)
     recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
     print(f"[jump stage] {len(recovered) - before} more identified")
+
+    # match stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_match_stage(recovered, live, T, run, signature, pmap))
+    print(f"[match stage] {len(recovered) - before} more identified")
 
     diego_stage(live, T, recovered)
 
