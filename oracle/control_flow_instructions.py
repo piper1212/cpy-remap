@@ -1,4 +1,53 @@
 """
+reoccuring code 
+"""
+import opcode as stock
+from collections import defaultdict
+
+
+# takes in recovered: {value: name} for known opcodes so far and returns {value: name} for the newly found ones
+def run_stage(recovered, live, T, run, signature, pmap, fingerprint_function, NAMES):
+
+    # get recovered scrambled opcodes
+    known_names = set(recovered.values())  
+    name_to_opcode = {n: v for v, n in recovered.items()}  # flip dict
+    LC, PE = name_to_opcode["LOAD_CONST"], name_to_opcode["PRINT_EXPR"]
+
+    # get stock opcodes
+    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"] 
+    sT = next(v for v in range(256) if stock.opname[v].startswith("<")) # get normal python trap (first unused number, its opname shows "<0>" bc that shows unused)
+
+    # get reference (normal Python)
+    names = [n for n in stock.opmap if n not in known_names] # opcodes that haven't been uncovered yet
+    ref = dict(zip(names, pmap(lambda n: fingerprint_function(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))   # name's NORMAL number in the hole, on normal Python
+    # ref contains name to fingerprint
+    ref_fingerprint_to_opname = defaultdict(list)
+    for name, fingerprint in ref.items():
+        ref_fingerprint_to_opname[fingerprint].append(name)
+    
+    # get scrambled
+    unknown = [v for v in live if v not in recovered] # scrambled numbers not identified yet
+    target_opcode_to_fingerprint = dict(zip(unknown, pmap(                         
+        lambda v: fingerprint_function(v, LC, PE, T, "target", run, signature), unknown))) 
+    
+    # find opcodes
+    found_opcode_to_opname = {}
+    for opcode, fingerprint in target_opcode_to_fingerprint.items():
+        candidates = ref_fingerprint_to_opname.get(fingerprint, [])  #fingerprint_function added
+        if len(candidates) == 1 and candidates[0] in NAMES:
+            found_opcode_to_opname[opcode] = candidates[0]
+    
+    # extra check
+    # keep only names claimed once
+    claimed = defaultdict(int)    # name -> how many numbers claimed it (new keys start at 0)
+    for n in found_opcode_to_opname.values():    # count every claim
+        claimed[n] += 1
+    return {v: n for v, n in found_opcode_to_opname.items() if claimed[n] == 1} 
+
+
+
+
+"""
 # Need to show where execution landed after the hole
 index 0-3: LOAD_CONST pad (so pops don't hit an empty stack)
 index 4: LOAD_CONST True/False (condition the jump looks at)
@@ -34,8 +83,6 @@ if it fell through to  6, trap, so not a jump
 if it landed on 9, PRINT_EXPR prints top of stack, then the trap at 10 reports line 11. if jump kept the True/False, prints True/False. if jump popped it, prints the pad underneath which is "p3"
 """
 
-import opcode as stock
-from collections import defaultdict
 
 HOLE_AT = 5 # index of hole
 TARGET = 9 # absolute landing spot, holds PRINT_EXpR
@@ -59,41 +106,63 @@ def get_jump_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
     # signature() reduces the run to tuple of (exit code, output, last error, trap line)
 
 
-# takes in recovered: {value: name} for known opcodes so far and returns {value: name} for the newly found ones
-def run_control_flow_stage(recovered, live, T, run, signature, pmap):
 
-    # get recovered scrambled opcodes
-    known_names = set(recovered.values())  
-    name_to_opcode = {n: v for v, n in recovered.items()}  # flip dict
-    LC, PE = name_to_opcode["LOAD_CONST"], name_to_opcode["PRINT_EXPR"]
 
-    # get stock opcodes
-    sLC, sPE = stock.opmap["LOAD_CONST"], stock.opmap["PRINT_EXPR"] 
-    sT = next(v for v in range(256) if stock.opname[v].startswith("<")) # get normal python trap (first unused number, its opname shows "<0>" bc that shows unused)
+"""
+match instructions: MATCH_MAPPING and MATCH_SEQUENCE
 
-    # get reference (normal Python)
-    names = [n for n in stock.opmap if n not in known_names] # opcodes that haven't been uncovered yet
-    ref = dict(zip(names, pmap(lambda n: get_jump_fingerprint(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))   # name's NORMAL number in the hole, on normal Python
-    # ref contains name to fingerprint
-    ref_fingerprint_to_opname = defaultdict(list)
-    for name, fingerprint in ref.items():
-        ref_fingerprint_to_opname[fingerprint].append(name)
-    
-    # get scrambled
-    unknown = [v for v in live if v not in recovered] # scrambled numbers not identified yet
-    target_opcode_to_fingerprint = dict(zip(unknown, pmap(                         
-        lambda v: get_jump_fingerprint(v, LC, PE, T, "target", run, signature), unknown))) 
-    
-    # find opcodes
-    found_opcode_to_opname = {}
-    for opcode, fingerprint in target_opcode_to_fingerprint.items():
-        candidates = ref_fingerprint_to_opname.get(fingerprint, []) 
-        if len(candidates) == 1 and candidates[0] in JUMP_NAMES:
-            found_opcode_to_opname[opcode] = candidates[0]
-    
-    # extra check
-    # keep only names claimed once
-    claimed = defaultdict(int)    # name -> how many numbers claimed it (new keys start at 0)
-    for n in found_opcode_to_opname.values():    # count every claim
-        claimed[n] += 1
-    return {v: n for v, n in found_opcode_to_opname.items() if claimed[n] == 1} 
+used to implement structural pattern matching (match/case)
+for example:
+match x:
+    case {"a": 1}: ...  this one needs MATCH_MAPPING bc it is a dict
+    case [a, b]: ...  this one needs MATCH_SEQUENCE bc it is a sequency (list or tuple) (not a string)
+both look at the top of the stack w/out removing it and push True or False on top
+MATCH_MAPPING - True if the value is a mapping
+MATCH_SEQUENCE - True if the value is a sequence
+
+so need to give them a dict once and a list once
+if {}, MATCH_MAPPING prints True, then {}. MATCH_SEQUENCE would print False then {}
+if [1], MATCH_SEQUENCE prints True, then [1]. MATCH_MAPPING would print False then [1]. 
+"""
+
+MATCH_NAMES = ["MATCH_MAPPING", "MATCH_SEQUENCE"]
+
+#refactor later b/c lots of duplicate code w/ jump stuff
+
+def build_match_program(hole, subject, LC, PE, T):
+    consts = ["p0", "p1", "p2", "p3", subject]          # pad, then the dict or list on top
+    instrs = [(LC, i) for i in range(len(consts))]      # 0-4: load them
+    instrs.append((hole, 0))                            # 5: opcode being tested
+    instrs += [(PE, 0)] * 2 + [(T, 0)] * 2              # 6-7: print top two, 8-9: traps
+    return instrs, consts
+
+
+def get_match_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
+    return tuple(signature(run(*build_match_program(hole, subject, LC, PE, T), on=ref_or_target_str))
+                 for subject in ({}, [1]))              # once with a dict, once with a list
+
+
+
+"""
+DICT_UPDATE and DICT_MERGE are stack operations used to combine mappings into a dictionary
+DICT_UPDATE(i) - builds dictionary literals that use unpacking. pops the top mapping off the evaluation stack and updates the target dictionary located at stack position i. Duplicates keys, silently overwriting existing keys w/ teh newer values
+DICT_MERGE(i) - builds the keyword-argument dictionary when calling a function with multiple unpacked mappings. stack stuff same as DICT_UPDATES. does not do duplicate keys = raises TypeError if a key already exists in target dictionary
+DICT_UPDATE used for dict literals. {**a, **b}. duplicate keys allowed, later value wins 
+and DICT_MERGE used for function calls. f(**a, **b). duplicate keys error
+"""
+
+DICT_NAMES = ["DICT_MERGE", "DICT_UPDATE"]
+
+
+def build_dict_program(hole, second, LC, PE, T):
+    consts = ["p0", "p1", "p2", "p3", {"a": 1}, second]   # pad, target dict, dict to merge in
+    instrs = [(LC, i) for i in range(len(consts))]        # 0-5: load them
+    instrs.append((hole, 1))                              # 6: opcode being tested, arg 1
+    instrs += [(PE, 0)] * 2 + [(T, 0)] * 2                # 7-8: print top two, 9-10: traps
+    return instrs, consts
+
+
+def get_dict_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
+    return tuple(signature(run(*build_dict_program(hole, second, LC, PE, T), on=ref_or_target_str))
+                 for second in ({"a": 2}, {"b": 2}))      # once with a duplicate key, once without
+

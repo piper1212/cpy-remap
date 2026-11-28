@@ -415,6 +415,9 @@ def main():
         found, ambiguous = stage3(live, LC, PE, T)
         recovered.update(found)
         print(f"[stage 3] {len(found)} more identified by signature matching; {len(ambiguous)} values in tie groups")
+        #debugging:
+        for v, cands in ambiguous.items():
+            print(f"  tie: {v} could be {cands}")
 
         # Cache intermediate results for development
         with open(CACHE_FILE, "w") as f:
@@ -426,8 +429,21 @@ def main():
 
     # jump stage  
     before = len(recovered)
-    recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
+    #recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_jump_fingerprint, control_flow_instructions.JUMP_NAMES))
     print(f"[jump stage] {len(recovered) - before} more identified")
+
+    # match stage
+    before = len(recovered)
+    #recovered.update(control_flow_instructions.run_match_stage(recovered, live, T, run, signature, pmap))
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_match_fingerprint, control_flow_instructions.MATCH_NAMES))
+    print(f"[match stage] {len(recovered) - before} more identified")
+
+    # dict stage
+    before = len(recovered)
+    #recovered.update(control_flow_instructions.run_dict_stage(recovered, live, T, run, signature, pmap))
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_dict_fingerprint, control_flow_instructions.DICT_NAMES))
+    print(f"[dict stage] {len(recovered) - before} more identified")
 
     diego_stage(live, T, recovered)
 
