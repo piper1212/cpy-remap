@@ -45,8 +45,76 @@ DEV_MODE = os.getenv("DEV_MODE") == "1"
 CACHE_FILE = f"stage3_cache_{TARGET_MAGIC}.json"
 CANDIDATE_CACHE = f"diego_cache_{TARGET_MAGIC}.json"
 
+# ---------------------------------------------------------------- attribute and method probes
+
+OBJECT_SETUP = """
+class ProbeObject:
+
+    def __init__(self):
+        self.x = 42
+        self.y = 99
+
+    def __repr__(self):
+        return "probe_object"
+
+    def add(self, a, b):
+        return a + b
+
+    def get_x(self):
+        return self.x
+
+obj = ProbeObject()
+
+other = ProbeObject()
+other.x = 777
+other.y = 888
+"""
+
+OBJECT_NAMES = (
+    "obj",       # 0
+    "x",         # 1
+    "y",         # 2
+    "missing",   # 3
+    "add",       # 4
+    "get_x",     # 5
+    "other",     # 6
+    "__name__",  # 7
+    "__self__"   # 8
+)
+
+# ---------------------------------------------------------------- function probes
+
+FUNCTION_SETUP = """
+def combine(a, b, c):
+    return a * 100 + b * 10 + c
+
+def subtract(a, b):
+    return a - b
+
+def defaults(a, b=10):
+    return a + b
+
+def keyword_only(*, x):
+    return x
+"""
+
+FUNCTION_NAMES = (
+    "combine",       # 0
+    "subtract",      # 1
+    "defaults",      # 2
+    "keyword_only"   # 3
+)
+
 # ---------------------------------------------------------------- assembler + runner
-def make_code(instrs, consts=(None,), varnames=()):
+def make_code(
+    instrs,
+    consts=(None,),
+    varnames=(),
+    names=(),
+    flags=0,
+    freevars=(),
+    cellvars=()
+):
     raw = bytes(b for op, arg in instrs for b in (op, arg))
 
     return types.CodeType(
@@ -55,34 +123,219 @@ def make_code(instrs, consts=(None,), varnames=()):
         0,                          # kwonlyargcount
         len(varnames),              # nlocals
         64,                         # stacksize
-        0,                          # flags
+        flags,                      # flags
         raw,                        # bytecode
-        tuple(consts),              # constant table
-        (),                         # names
+        tuple(consts),              # constants
+        tuple(names),               # names
         tuple(varnames),            # local variable names
         "<probe>",                  # filename
         "<module>",                 # code object name
         0,                          # firstlineno
         bytes([2, 1]) * len(instrs), # linetable
-        (),                         # freevars
-        ()                          # cellvars
+        tuple(freevars),             # free variables
+        tuple(cellvars)              # cell variables
     )
 
-
-def run(instrs, consts=(None,), on="target", varnames=()):    
+def run(
+    instrs,
+    consts=(None,),
+    on="target",
+    varnames=(),
+    names=(),
+    namespaces=None,
+    setup=None,
+    capture_return=False
+):
     py, hdr = (TARGET, TARGET_HDR) if on == "target" else (REF, REF_HDR)
-    path = os.path.join(TMP, f"{time.perf_counter_ns()}_{os.getpid()}.pyc")
+
+    path = os.path.join(
+        TMP,
+        f"{time.perf_counter_ns()}_{os.getpid()}.pyc"
+    )
+
     with open(path, "wb") as f:
-        f.write(hdr + marshal.dumps(make_code(instrs, consts, varnames)))
+        f.write(
+            hdr + marshal.dumps(
+                make_code(instrs, consts, varnames, names)
+            )
+        )
+
     NPROBES[0] += 1
+
     try:
-        r = subprocess.run([py, "-I", "-S", path], capture_output=True, timeout=2)
-        return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+
+        if namespaces is None and setup is None and not capture_return:
+
+            cmd = [py, "-I", "-S", path]
+
+        else:
+
+            wrapper = """
+import sys
+import json
+import marshal
+
+with open(sys.argv[1], "rb") as f:
+    f.read(16)
+    code = marshal.load(f)
+
+global_ns, local_ns = json.loads(sys.argv[2])
+
+setup = sys.argv[3]
+
+if setup:
+    exec(setup, global_ns, global_ns)
+
+if sys.argv[4] == "1":
+    result = eval(code, global_ns, local_ns)
+    print(repr(result))
+else:
+    exec(code, global_ns, local_ns)
+"""
+
+            cmd = [
+                py, "-I", "-S",
+                "-c", wrapper,
+                path,
+                json.dumps(
+                    namespaces if namespaces is not None else ({}, {})
+                ),
+                setup or "",
+                "1" if capture_return else "0"
+            ]
+
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=2
+        )
+
+        return (
+            r.returncode,
+            r.stdout.decode(errors="replace"),
+            r.stderr.decode(errors="replace")
+        )
+
     except subprocess.TimeoutExpired:
         return "TIMEOUT", "", ""
+
     finally:
         os.unlink(path)
 
+def run_closure(
+    instrs,
+    consts=(None,),
+    values=(42, 99),
+    freevars=("x", "y"),
+    class_locals=None
+):
+
+    flags = 0x03 if class_locals is None else 0
+
+    code = make_code(
+        instrs,
+        consts=consts,
+        flags=flags,
+        freevars=freevars
+    )
+
+    path = os.path.join(
+        TMP,
+        f"closure_{time.perf_counter_ns()}_{os.getpid()}.pyc"
+    )
+
+    with open(path, "wb") as f:
+        f.write(TARGET_HDR + marshal.dumps(code))
+
+    wrapper = """
+import sys
+import json
+import marshal
+import types
+
+with open(sys.argv[1], "rb") as f:
+    f.read(16)
+    code = marshal.load(f)
+
+values = json.loads(sys.argv[2])
+class_locals = json.loads(sys.argv[3])
+
+cells = tuple(
+    types.CellType(value)
+    for value in values
+)
+
+func = types.FunctionType(
+    code,
+    {"__name__": "__probe__"},
+    closure=cells
+)
+
+def inspect_cell(cell):
+    try:
+        return cell.cell_contents
+    except ValueError:
+        return "<EMPTY>"
+
+if class_locals is None:
+
+    result = func()
+
+    if isinstance(result, types.CellType):
+        result = ("cell", inspect_cell(result))
+
+    print(repr(result))
+
+    print(repr(tuple(
+        inspect_cell(cell)
+        for cell in cells
+    )))
+
+else:
+
+    class ProbeMeta(type):
+
+        @classmethod
+        def __prepare__(mcls, name, bases):
+            return dict(class_locals)
+
+    __build_class__(
+        func,
+        "ProbeClass",
+        metaclass=ProbeMeta
+    )
+"""
+
+    NPROBES[0] += 1
+
+    try:
+
+        result = subprocess.run(
+            [
+                TARGET,
+                "-I",
+                "-S",
+                "-c",
+                wrapper,
+                path,
+                json.dumps(values),
+                json.dumps(class_locals)
+            ],
+            capture_output=True,
+            timeout=2
+        )
+
+        return (
+            result.returncode,
+            result.stdout.decode(errors="replace"),
+            result.stderr.decode(errors="replace")
+        )
+
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "", ""
+
+    finally:
+        os.unlink(path)
 
 def signature(res):
     """Reduce a run to something comparable across interpreters."""
@@ -100,6 +353,77 @@ def signature(res):
 def pmap(fn, items):
     return list(POOL.map(fn, items))
 
+def confirm_return_value(LC, RV, T):
+
+    code = make_code(
+        [
+            (LC, 0),
+            (RV, 0),
+            (T, 0)
+        ],
+        consts=(42,),
+        flags=0x20
+    )
+
+    path = os.path.join(
+        TMP,
+        f"generator_{time.perf_counter_ns()}_{os.getpid()}.pyc"
+    )
+
+    with open(path, "wb") as f:
+        f.write(TARGET_HDR + marshal.dumps(code))
+
+    wrapper = """
+import sys
+import marshal
+import types
+
+with open(sys.argv[1], "rb") as f:
+    f.read(16)
+    code = marshal.load(f)
+
+func = types.FunctionType(code, {})
+generator = func()
+
+try:
+    value = next(generator)
+    print("YIELDED:", repr(value))
+
+except StopIteration as exc:
+    print("RETURNED:", repr(exc.value))
+"""
+
+    NPROBES[0] += 1
+
+    try:
+
+        result = subprocess.run(
+            [TARGET, "-I", "-S", "-c", wrapper, path],
+            capture_output=True,
+            timeout=2
+        )
+
+        stdout = result.stdout.decode(errors="replace")
+        stderr = result.stderr.decode(errors="replace")
+
+        print(
+            f"[DEBUG] Generator test for {RV}: "
+            f"rc={result.returncode}, "
+            f"stdout={stdout.strip()!r}, "
+            f"stderr={stderr.strip()!r}"
+        )
+
+        return (
+            result.returncode == 0
+            and stdout.strip() == "RETURNED: 42"
+            and not stderr.strip()
+        )
+
+    except subprocess.TimeoutExpired:
+        return False
+
+    finally:
+        os.unlink(path)
 
 # ---------------------------------------------------------------- stage 0: find traps
 def stage0():
@@ -375,14 +699,2303 @@ def recover_fast_ops(live, T, recovered):
 
     return {}
 
+def recover_delete_fast(live, T, recovered):
 
+    opmap = {
+        name: v for v, name in recovered.items()
+    }
+
+    # Ensure required opcodes have been recovered
+    required = ("LOAD_CONST", "PRINT_EXPR", "STORE_FAST", "LOAD_FAST")
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    if "DELETE_FAST" in opmap:
+        return {}
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+    SF = opmap["STORE_FAST"]
+    LF = opmap["LOAD_FAST"]
+
+    consts = (42, 99)
+    varnames = ("x", "y")
+
+    confirmed = []
+
+    for DF in unknown:
+
+        tests = [
+            # Test 1: Delete initialized x
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (DF, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "",
+                "UnboundLocalError: local variable 'x' referenced before assignment",
+                False
+            ),
+
+            # Test 2: Delete initialized y
+            (
+                [
+                    (LC, 1),
+                    (SF, 1),
+                    (DF, 1),
+                    (LF, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "",
+                "UnboundLocalError: local variable 'y' referenced before assignment",
+                False
+            ),
+
+            # Test 3: Deleting x does not affect y
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (LC, 1),
+                    (SF, 1),
+                    (DF, 0),
+                    (LF, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "99",
+                "SystemError: unknown opcode",
+                True
+            ),
+
+            # Test 4: Delete an unbound variable
+            (
+                [
+                    (DF, 0),
+                    (T, 0)
+                ],
+                "",
+                "UnboundLocalError: local variable 'x' referenced before assignment",
+                False
+            ),
+
+            # Test 5: Delete and reassign x
+            (
+                [
+                    (LC, 0),
+                    (SF, 0),
+                    (DF, 0),
+                    (LC, 1),
+                    (SF, 0),
+                    (LF, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                "99",
+                "SystemError: unknown opcode",
+                True
+            )
+        ]
+
+        passed = True
+
+        for instrs, expected_out, expected_err, expect_trap in tests:
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=consts,
+                varnames=varnames,
+                on="target"
+            )
+
+            reached_trap = bool(
+                re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            )
+
+            if not (
+                rc == 1
+                and stdout.strip() == expected_out
+                and stderr.strip().endswith(expected_err)
+                and reached_trap == expect_trap
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(DF)
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "DELETE_FAST"
+        }
+
+    return {}
+
+def recover_namespace_loads(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    PE = opmap["PRINT_EXPR"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    names = ("a", "b")
+
+    confirmed = {
+        "LOAD_NAME": [],
+        "LOAD_GLOBAL": []
+    }
+
+    for guess in unknown:
+
+        tests = [
+            # Test 1: Look up a
+            (
+                0,
+                {"a": 100},
+                {"a": 200},
+                "200",
+                "100"
+            ),
+
+            # Test 2: Look up b
+            (
+                1,
+                {"a": 100, "b": 300},
+                {"a": 200, "b": 400},
+                "400",
+                "300"
+            ),
+
+            # Test 3: Global fallback
+            (
+                0,
+                {"a": 500},
+                {},
+                "500",
+                "500"
+            )
+        ]
+
+        possible = {
+            "LOAD_NAME",
+            "LOAD_GLOBAL"
+        }
+
+        for arg, global_ns, local_ns, expected_name, expected_global in tests:
+
+            instrs = [
+                (guess, arg),
+                (PE, 0),
+                (T, 0)
+            ]
+
+            rc, stdout, stderr = run(
+                instrs,
+                names=names,
+                namespaces=(global_ns, local_ns)
+            )
+
+            if not (
+                rc == 1
+                and re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            ):
+                possible.clear()
+                break
+
+            if stdout.strip() != expected_name:
+                possible.discard("LOAD_NAME")
+
+            if stdout.strip() != expected_global:
+                possible.discard("LOAD_GLOBAL")
+
+            if not possible:
+                break
+
+        if not possible:
+            continue
+
+        # Test 4: Missing name raises NameError
+        rc, stdout, stderr = run(
+            [
+                (guess, 0),
+                (PE, 0),
+                (T, 0)
+            ],
+            names=names,
+            namespaces=({}, {})
+        )
+
+        if not (
+            rc == 1
+            and not stdout.strip()
+            and stderr.strip().endswith(
+                "NameError: name 'a' is not defined"
+            )
+        ):
+            continue
+
+        for name in possible:
+            confirmed[name].append(guess)
+
+    return {
+        values[0]: name
+        for name, values in confirmed.items()
+        if len(values) == 1 and name not in opmap
+    }
+
+def recover_namespace_stores(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "LOAD_CONST",
+        "PRINT_EXPR",
+        "LOAD_NAME",
+        "LOAD_GLOBAL"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+    LN = opmap["LOAD_NAME"]
+    LG = opmap["LOAD_GLOBAL"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    names = ("a", "b")
+
+    confirmed = {
+        "STORE_NAME": [],
+        "STORE_GLOBAL": []
+    }
+
+    for guess in unknown:
+
+        tests = [
+            # Test 1: Overwrite a
+            (
+                0,
+                42,
+                {"a": 100},
+                {"a": 200},
+                "42\n100",
+                "200\n42"
+            ),
+
+            # Test 2: Overwrite b
+            (
+                1,
+                99,
+                {"a": 100, "b": 300},
+                {"a": 200, "b": 400},
+                "99\n300",
+                "400\n99"
+            ),
+
+            # Test 3: Different value type
+            (
+                0,
+                "hello",
+                {"a": 100},
+                {"a": 200},
+                "'hello'\n100",
+                "200\n'hello'"
+            )
+        ]
+
+        possible = {
+            "STORE_NAME",
+            "STORE_GLOBAL"
+        }
+
+        for arg, value, global_ns, local_ns, expected_name, expected_global in tests:
+
+            instrs = [
+                (LC, 0),
+                (guess, arg),
+
+                (LN, arg),
+                (PE, 0),
+
+                (LG, arg),
+                (PE, 0),
+
+                (T, 0)
+            ]
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=(value,),
+                names=names,
+                namespaces=(global_ns, local_ns)
+            )
+
+            if not (
+                rc == 1
+                and re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            ):
+                possible.clear()
+                break
+
+            if stdout.strip() != expected_name:
+                possible.discard("STORE_NAME")
+
+            if stdout.strip() != expected_global:
+                possible.discard("STORE_GLOBAL")
+
+            if not possible:
+                break
+
+        for name in possible:
+            confirmed[name].append(guess)
+
+    return {
+        values[0]: name
+        for name, values in confirmed.items()
+        if len(values) == 1 and name not in opmap
+    }
+
+def recover_delete_global(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "PRINT_EXPR",
+        "LOAD_NAME",
+        "LOAD_GLOBAL"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    if "DELETE_GLOBAL" in opmap:
+        return {}
+
+    PE = opmap["PRINT_EXPR"]
+    LN = opmap["LOAD_NAME"]
+    LG = opmap["LOAD_GLOBAL"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    names = ("a", "b")
+
+    confirmed = []
+
+    for DG in unknown:
+
+        tests = [
+            # Test 1: Delete global a
+            (
+                [
+                    (DG, 0),
+                    (LN, 0),
+                    (PE, 0),
+                    (LG, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                {"a": 100},
+                {"a": 200},
+                "200",
+                "NameError: name 'a' is not defined",
+                False
+            ),
+
+            # Test 2: Delete global b
+            (
+                [
+                    (DG, 1),
+                    (LN, 1),
+                    (PE, 0),
+                    (LG, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                {"a": 100, "b": 300},
+                {"a": 200, "b": 400},
+                "400",
+                "NameError: name 'b' is not defined",
+                False
+            ),
+
+            # Test 3: Deleting a does not affect b
+            (
+                [
+                    (DG, 0),
+                    (LG, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                {"a": 100, "b": 300},
+                {"a": 200},
+                "300",
+                "SystemError: unknown opcode",
+                True
+            ),
+
+            # Test 4: Delete a nonexistent global,
+            # even though a local binding exists
+            (
+                [
+                    (DG, 0),
+                    (T, 0)
+                ],
+                {},
+                {"a": 200},
+                "",
+                "NameError: name 'a' is not defined",
+                False
+            )
+        ]
+
+        passed = True
+
+        for instrs, global_ns, local_ns, expected_out, expected_err, expect_trap in tests:
+
+            rc, stdout, stderr = run(
+                instrs,
+                names=names,
+                namespaces=(global_ns, local_ns)
+            )
+
+            reached_trap = bool(
+                re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            )
+
+            if not (
+                rc == 1
+                and stdout.strip() == expected_out
+                and stderr.strip().endswith(expected_err)
+                and reached_trap == expect_trap
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(DG)
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "DELETE_GLOBAL"
+        }
+
+    return {}
+
+def recover_object_opcode(
+    live,
+    T,
+    recovered,
+    opname,
+    build_tests
+):
+
+    if opname in recovered.values():
+        return {}
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for guess in unknown:
+
+        passed = True
+
+        for instrs, consts, expected_out, expected_err in build_tests(guess):
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=consts,
+                names=OBJECT_NAMES,
+                setup=OBJECT_SETUP
+            )
+
+            reached_trap = bool(
+                re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            )
+
+            if expected_err is None:
+
+                # Successful probe ending at the trap
+                valid = (
+                    rc == 1
+                    and stdout.strip() == expected_out
+                    and reached_trap
+                )
+
+            else:
+
+                # Probe expected to raise an exception
+                valid = (
+                    rc == 1
+                    and stdout.strip() == expected_out
+                    and stderr.strip().endswith(expected_err)
+                    and not reached_trap
+                )
+
+            if not valid:
+
+                # if opname == "LOAD_ATTR":
+                #     print(
+                #         f"[DEBUG] {opname} candidate {guess}\n"
+                #         f"  expected stdout: {expected_out!r}\n"
+                #         f"  actual stdout:   {stdout!r}\n"
+                #         f"  expected error:  {expected_err!r}\n"
+                #         f"  actual stderr:   {stderr!r}\n"
+                #         f"  return code:     {rc}\n"
+                #         f"  reached trap:    {reached_trap}\n"
+                #     )
+
+                passed = False
+                break
+
+
+        if passed:
+            confirmed.append(guess)
+
+    print(f"[DEBUG] {opname} confirmed candidates: {confirmed}")
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: opname
+        }
+
+    return {}
+
+def recover_load_attr(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_GLOBAL",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LG = opmap["LOAD_GLOBAL"]
+    PE = opmap["PRINT_EXPR"]
+
+    def build_tests(LA):
+
+        return [
+            # Test 1: obj.x
+            (
+                [
+                    (LG, 0),
+                    (LA, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "42",
+                None
+            ),
+
+            # Test 2: obj.y
+            (
+                [
+                    (LG, 0),
+                    (LA, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "99",
+                None
+            ),
+
+            # Test 3: other.x
+            (
+                [
+                    (LG, 6),
+                    (LA, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "777",
+                None
+            ),
+
+            # Test 4: Missing attribute
+            (
+                [
+                    (LG, 0),
+                    (LA, 3),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "",
+                "AttributeError: 'ProbeObject' object has no attribute 'missing'"
+            ),
+
+            # Test 5: Retrieve a bound method's name
+            (
+                [
+                    (LG, 0),
+                    (LA, 4),
+                    (LA, 7),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "'add'",
+                None
+            ),
+
+            # Test 6: Retrieve the bound receiver
+            (
+                [
+                    (LG, 0),
+                    (LA, 4),
+                    (LA, 8),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "probe_object",
+                None
+            ),
+
+            # Test 7: Verify stack consumption
+            (
+                [
+                    (LC, 0),
+                    (LG, 0),
+                    (LA, 4),
+                    (LA, 7),
+                    (PE, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (12345,),
+                "'add'\n12345",
+                None
+            )
+        ]
+
+    return recover_object_opcode(
+        live,
+        T,
+        recovered,
+        "LOAD_ATTR",
+        build_tests
+    )
+
+def recover_store_attr(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_GLOBAL",
+        "LOAD_ATTR",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LG = opmap["LOAD_GLOBAL"]
+    LA = opmap["LOAD_ATTR"]
+    PE = opmap["PRINT_EXPR"]
+
+    def build_tests(SA):
+
+        return [
+            # Test 1: obj.x = 123
+            (
+                [
+                    (LC, 0),
+                    (LG, 0),
+                    (SA, 1),
+
+                    (LG, 0),
+                    (LA, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (123,),
+                "123",
+                None
+            ),
+
+            # Test 2: obj.y = "hello"
+            (
+                [
+                    (LC, 0),
+                    (LG, 0),
+                    (SA, 2),
+
+                    (LG, 0),
+                    (LA, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                ("hello",),
+                "'hello'",
+                None
+            ),
+
+            # Test 3: Modifying x does not affect y
+            (
+                [
+                    (LC, 0),
+                    (LG, 0),
+                    (SA, 1),
+
+                    (LG, 0),
+                    (LA, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (123,),
+                "99",
+                None
+            ),
+
+            # Test 4: Create a new attribute
+            (
+                [
+                    (LC, 0),
+                    (LG, 0),
+                    (SA, 3),
+
+                    (LG, 0),
+                    (LA, 3),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (456,),
+                "456",
+                None
+            ),
+
+            # Test 5: Modifying obj does not affect other
+            (
+                [
+                    (LC, 0),
+                    (LG, 0),
+                    (SA, 1),
+
+                    (LG, 6),
+                    (LA, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (123,),
+                "777",
+                None
+            )
+        ]
+
+    return recover_object_opcode(
+        live,
+        T,
+        recovered,
+        "STORE_ATTR",
+        build_tests
+    )
+
+def recover_delete_attr(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "LOAD_GLOBAL",
+        "LOAD_ATTR",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LG = opmap["LOAD_GLOBAL"]
+    LA = opmap["LOAD_ATTR"]
+    PE = opmap["PRINT_EXPR"]
+
+    def build_tests(DA):
+
+        return [
+            # Test 1: Delete obj.x, then load it
+            (
+                [
+                    (LG, 0),
+                    (DA, 1),
+
+                    (LG, 0),
+                    (LA, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "",
+                "AttributeError: 'ProbeObject' object has no attribute 'x'"
+            ),
+
+            # Test 2: Delete obj.y, then load it
+            (
+                [
+                    (LG, 0),
+                    (DA, 2),
+
+                    (LG, 0),
+                    (LA, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "",
+                "AttributeError: 'ProbeObject' object has no attribute 'y'"
+            ),
+
+            # Test 3: Deleting x does not affect y
+            (
+                [
+                    (LG, 0),
+                    (DA, 1),
+
+                    (LG, 0),
+                    (LA, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "99",
+                None
+            ),
+
+            # Test 4: Delete a nonexistent attribute
+            (
+                [
+                    (LG, 0),
+                    (DA, 3),
+                    (T, 0)
+                ],
+                (),
+                "",
+                "AttributeError: missing"
+            ),
+
+            # Test 5: Deleting obj.x does not affect other.x
+            (
+                [
+                    (LG, 0),
+                    (DA, 1),
+
+                    (LG, 6),
+                    (LA, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "777",
+                None
+            )
+        ]
+
+    return recover_object_opcode(
+        live,
+        T,
+        recovered,
+        "DELETE_ATTR",
+        build_tests
+    )
+
+
+def recover_load_method(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "LOAD_GLOBAL",
+        "LOAD_ATTR",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LG = opmap["LOAD_GLOBAL"]
+    LA = opmap["LOAD_ATTR"]
+    PE = opmap["PRINT_EXPR"]
+
+    def build_tests(LM):
+
+        return [
+            # Test 1: Load obj.add
+            (
+                [
+                    (LG, 0),
+                    (LM, 4),
+
+                    (LA, 1),   # Receiver's x
+                    (PE, 0),
+
+                    (LA, 7),   # Function's __name__
+                    (PE, 0),
+
+                    (T, 0)
+                ],
+                (),
+                "42\n'add'",
+                None
+            ),
+
+            # Test 2: Load obj.get_x
+            (
+                [
+                    (LG, 0),
+                    (LM, 5),
+
+                    (LA, 2),
+                    (PE, 0),
+
+                    (LA, 7),
+                    (PE, 0),
+
+                    (T, 0)
+                ],
+                (),
+                "99\n'get_x'",
+                None
+            ),
+
+            # Test 3: Load other.add
+            (
+                [
+                    (LG, 6),
+                    (LM, 4),
+
+                    (LA, 1),
+                    (PE, 0),
+
+                    (LA, 7),
+                    (PE, 0),
+
+                    (T, 0)
+                ],
+                (),
+                "777\n'add'",
+                None
+            ),
+
+            # Test 4: Load nonexistent method
+            (
+                [
+                    (LG, 0),
+                    (LM, 3),
+                    (T, 0)
+                ],
+                (),
+                "",
+                "AttributeError: 'ProbeObject' object has no attribute 'missing'"
+            )
+        ]
+
+    return recover_object_opcode(
+        live,
+        T,
+        recovered,
+        "LOAD_METHOD",
+        build_tests
+    )
+
+def recover_call_method(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_GLOBAL",
+        "LOAD_METHOD",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LG = opmap["LOAD_GLOBAL"]
+    LM = opmap["LOAD_METHOD"]
+    PE = opmap["PRINT_EXPR"]
+
+    def build_tests(CM):
+
+        return [
+            # Test 1: obj.add(10, 20)
+            (
+                [
+                    (LG, 0),
+                    (LM, 4),
+
+                    (LC, 0),
+                    (LC, 1),
+
+                    (CM, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (10, 20),
+                "30",
+                None
+            ),
+
+            # Test 2: obj.add("a", "b")
+            (
+                [
+                    (LG, 0),
+                    (LM, 4),
+
+                    (LC, 0),
+                    (LC, 1),
+
+                    (CM, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                ("a", "b"),
+                "'ab'",
+                None
+            ),
+
+            # Test 3: obj.get_x()
+            (
+                [
+                    (LG, 0),
+                    (LM, 5),
+
+                    (CM, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "42",
+                None
+            ),
+
+            # Test 4: other.get_x()
+            (
+                [
+                    (LG, 6),
+                    (LM, 5),
+
+                    (CM, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (),
+                "777",
+                None
+            ),
+
+            # Test 5: Incorrect argument count
+            (
+                [
+                    (LG, 0),
+                    (LM, 4),
+
+                    (LC, 0),
+
+                    (CM, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (10,),
+                "",
+                "TypeError: ProbeObject.add() missing 1 required positional argument: 'b'"
+            )
+        ]
+
+    return recover_object_opcode(
+        live,
+        T,
+        recovered,
+        "CALL_METHOD",
+        build_tests
+    )
+
+def recover_return_value(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "RETURN_VALUE" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for RV in unknown:
+
+        tests = [
+            # Test 1: Return an integer
+            (
+                [(LC, 0), (RV, 0), (T, 0)],
+                (42,),
+                "42"
+            ),
+
+            # Test 2: Return a string
+            (
+                [(LC, 0), (RV, 0), (T, 0)],
+                ("hello",),
+                "'hello'"
+            ),
+
+            # Test 3: Return None
+            (
+                [(LC, 0), (RV, 0), (T, 0)],
+                (None,),
+                "None"
+            ),
+
+            # Test 4: Return a tuple
+            (
+                [(LC, 0), (RV, 0), (T, 0)],
+                ((10, 20, 30),),
+                "(10, 20, 30)"
+            ),
+
+            # Test 5: Instructions after return
+            # must not execute
+            (
+                [
+                    (LC, 0),
+                    (RV, 0),
+
+                    (LC, 1),
+                    (PE, 0),
+
+                    (T, 0)
+                ],
+                (123, 456),
+                "123"
+            ),
+
+            # Test 6: Perform an observable operation
+            # before returning
+            (
+                [
+                    (LC, 0),
+                    (PE, 0),
+
+                    (LC, 1),
+                    (RV, 0),
+
+                    (T, 0)
+                ],
+                (42, 99),
+                "42\n99"
+            )
+        ]
+
+        passed = True
+
+        for test_number, (
+            instrs,
+            consts,
+            expected
+        ) in enumerate(tests, start=1):
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=consts,
+                capture_return=True
+            )
+
+            valid = (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            )
+
+            if not valid:
+
+                print(
+                    f"[DEBUG] RETURN_VALUE candidate {RV} "
+                    f"failed test {test_number}\n"
+                    f"  expected stdout: {expected!r}\n"
+                    f"  actual stdout:   {stdout!r}\n"
+                    f"  actual stderr:   {stderr!r}\n"
+                    f"  return code:     {rc}"
+                )
+
+                passed = False
+                break
+
+        if passed:
+
+            if confirm_return_value(LC, RV, T):
+                confirmed.append(RV)
+    print(
+        f"[DEBUG] RETURN_VALUE confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "RETURN_VALUE"
+        }
+
+    return {}
+
+def recover_call_function_kw(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "CALL_FUNCTION_KW" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_GLOBAL",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LG = opmap["LOAD_GLOBAL"]
+    PE = opmap["PRINT_EXPR"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for CK in unknown:
+
+        tests = [
+            # Test 1: combine(1, c=3, b=2)
+            (
+                [
+                    (LG, 0),
+
+                    (LC, 0),
+                    (LC, 1),
+                    (LC, 2),
+                    (LC, 3),
+
+                    (CK, 3),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (1, 3, 2, ("c", "b")),
+                "123",
+                None
+            ),
+
+            # Test 2: subtract(b=3, a=10)
+            (
+                [
+                    (LG, 1),
+
+                    (LC, 0),
+                    (LC, 1),
+                    (LC, 2),
+
+                    (CK, 2),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (3, 10, ("b", "a")),
+                "7",
+                None
+            ),
+
+            # Test 3: defaults(a=5)
+            (
+                [
+                    (LG, 2),
+
+                    (LC, 0),
+                    (LC, 1),
+
+                    (CK, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (5, ("a",)),
+                "15",
+                None
+            ),
+
+            # Test 4: keyword_only(x=99)
+            (
+                [
+                    (LG, 3),
+
+                    (LC, 0),
+                    (LC, 1),
+
+                    (CK, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (99, ("x",)),
+                "99",
+                None
+            ),
+
+            # Test 5: Invalid keyword argument
+            (
+                [
+                    (LG, 1),
+
+                    (LC, 0),
+                    (LC, 1),
+
+                    (CK, 1),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (10, ("z",)),
+                "",
+                "TypeError: subtract() got an unexpected keyword argument 'z'"
+            )
+        ]
+
+        passed = True
+
+        for instrs, consts, expected_out, expected_err in tests:
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=consts,
+                names=FUNCTION_NAMES,
+                setup=FUNCTION_SETUP
+            )
+
+            reached_trap = bool(
+                re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            )
+
+            if expected_err is None:
+
+                valid = (
+                    rc == 1
+                    and stdout.strip() == expected_out
+                    and reached_trap
+                )
+
+            else:
+
+                valid = (
+                    rc == 1
+                    and stdout.strip() == expected_out
+                    and stderr.strip().endswith(expected_err)
+                    and not reached_trap
+                )
+
+            if not valid:
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(CK)
+
+    print(
+        f"[DEBUG] CALL_FUNCTION_KW confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "CALL_FUNCTION_KW"
+        }
+
+    return {}
+
+
+def recover_make_function(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "MAKE_FUNCTION" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "RETURN_VALUE",
+        "CALL_FUNCTION",
+        "PRINT_EXPR",
+        "LOAD_ATTR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    RV = opmap["RETURN_VALUE"]
+    CF = opmap["CALL_FUNCTION"]
+    PE = opmap["PRINT_EXPR"]
+    LA = opmap["LOAD_ATTR"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    # Inner function returning 42
+    inner_42 = make_code(
+        [
+            (LC, 0),
+            (RV, 0)
+        ],
+        consts=(42,)
+    )
+
+    # Inner function returning a string
+    inner_hello = make_code(
+        [
+            (LC, 0),
+            (RV, 0)
+        ],
+        consts=("hello",)
+    )
+
+    # Inner function returning a tuple
+    inner_tuple = make_code(
+        [
+            (LC, 0),
+            (RV, 0)
+        ],
+        consts=((10, 20, 30),)
+    )
+
+    confirmed = []
+
+    for MF in unknown:
+
+        tests = [
+            # Test 1: Create and call a function
+            # returning an integer
+            (
+                [
+                    (LC, 0),
+                    (LC, 1),
+
+                    (MF, 0),
+                    (CF, 0),
+
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (inner_42, "generated"),
+                (),
+                "42"
+            ),
+
+            # Test 2: Create and call a function
+            # returning a string
+            (
+                [
+                    (LC, 0),
+                    (LC, 1),
+
+                    (MF, 0),
+                    (CF, 0),
+
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (inner_hello, "generated"),
+                (),
+                "'hello'"
+            ),
+
+            # Test 3: Create and call a function
+            # returning a tuple
+            (
+                [
+                    (LC, 0),
+                    (LC, 1),
+
+                    (MF, 0),
+                    (CF, 0),
+
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (inner_tuple, "generated"),
+                (),
+                "(10, 20, 30)"
+            ),
+
+            # Test 4: Verify the generated
+            # function's qualified name
+            (
+                [
+                    (LC, 0),
+                    (LC, 1),
+
+                    (MF, 0),
+
+                    (LA, 0),
+                    (PE, 0),
+                    (T, 0)
+                ],
+                (inner_42, "custom_function"),
+                ("__qualname__",),
+                "'custom_function'"
+            )
+        ]
+
+        passed = True
+
+        for instrs, consts, names, expected in tests:
+
+            rc, stdout, stderr = run(
+                instrs,
+                consts=consts,
+                names=names
+            )
+
+            reached_trap = bool(
+                re.search(
+                    rf"XXX lineno: {len(instrs)}, opcode: {T}\b",
+                    stderr
+                )
+            )
+
+            valid = (
+                rc == 1
+                and stdout.strip() == expected
+                and reached_trap
+            )
+
+            if not valid:
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(MF)
+
+    print(
+        f"[DEBUG] MAKE_FUNCTION confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "MAKE_FUNCTION"
+        }
+
+    return {}
+
+def recover_load_deref(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "LOAD_DEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "RETURN_VALUE",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    RV = opmap["RETURN_VALUE"]
+    PE = opmap["PRINT_EXPR"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for LD in unknown:
+
+        tests = [
+            # Test 1: Read cell x
+            (
+                [(LD, 0), (RV, 0)],
+                (42, 99),
+                "42\n(42, 99)"
+            ),
+
+            # Test 2: Read cell y
+            (
+                [(LD, 1), (RV, 0)],
+                (42, 99),
+                "99\n(42, 99)"
+            ),
+
+            # Test 3: Different cell contents
+            (
+                [(LD, 0), (RV, 0)],
+                ("hello", "world"),
+                "'hello'\n('hello', 'world')"
+            ),
+
+            # Test 4: Cell containing None
+            (
+                [(LD, 0), (RV, 0)],
+                (None, 99),
+                "None\n(None, 99)"
+            )
+        ]
+
+        passed = True
+
+        for instrs, values, expected in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                values=values
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if not passed:
+            continue
+
+        # Distinguish LOAD_DEREF from LOAD_CLASSDEREF.
+        #
+        # Cell x contains 42.
+        # Class namespace x contains 200.
+        #
+        # LOAD_DEREF must ignore the class namespace.
+
+        rc, stdout, stderr = run_closure(
+            [
+                (LD, 0),
+                (PE, 0),
+                (LC, 0),
+                (RV, 0)
+            ],
+            consts=(None,),
+            values=(42, 99),
+            class_locals={"x": 200}
+        )
+
+        if (
+            rc == 0
+            and stdout.strip() == "42"
+            and not stderr.strip()
+        ):
+            confirmed.append(LD)
+
+    print(
+        f"[DEBUG] LOAD_DEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "LOAD_DEREF"
+        }
+
+    return {}
+
+def recover_load_closure(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "LOAD_CLOSURE" in opmap:
+        return {}
+
+    if "RETURN_VALUE" not in opmap:
+        return {}
+
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for LCL in unknown:
+
+        tests = [
+            # Test 1: Return cell x itself
+            (
+                [(LCL, 0), (RV, 0)],
+                (42, 99),
+                "('cell', 42)\n(42, 99)"
+            ),
+
+            # Test 2: Return cell y itself
+            (
+                [(LCL, 1), (RV, 0)],
+                (42, 99),
+                "('cell', 99)\n(42, 99)"
+            ),
+
+            # Test 3: Different contents
+            (
+                [(LCL, 0), (RV, 0)],
+                ("hello", "world"),
+                "('cell', 'hello')\n('hello', 'world')"
+            ),
+
+            # Test 4: Cell containing None
+            (
+                [(LCL, 0), (RV, 0)],
+                (None, 99),
+                "('cell', None)\n(None, 99)"
+            )
+        ]
+
+        passed = True
+
+        for instrs, values, expected in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                values=values
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(LCL)
+
+    print(
+        f"[DEBUG] LOAD_CLOSURE confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "LOAD_CLOSURE"
+        }
+
+    return {}
+
+def recover_store_deref(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "STORE_DEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_DEREF",
+        "RETURN_VALUE"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LD = opmap["LOAD_DEREF"]
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for SD in unknown:
+
+        tests = [
+            # Test 1: Overwrite cell x
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (123,),
+                "123\n(123, 99)"
+            ),
+
+            # Test 2: Overwrite cell y
+            (
+                [
+                    (LC, 0),
+                    (SD, 1),
+                    (LD, 1),
+                    (RV, 0)
+                ],
+                (456,),
+                "456\n(42, 456)"
+            ),
+
+            # Test 3: Store a string
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                ("hello",),
+                "'hello'\n('hello', 99)"
+            ),
+
+            # Test 4: Repeated overwriting
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+
+                    (LC, 1),
+                    (SD, 0),
+
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (123, 456),
+                "456\n(456, 99)"
+            ),
+
+            # Test 5: Store None
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (None,),
+                "None\n(None, 99)"
+            )
+        ]
+
+        passed = True
+
+        for instrs, consts, expected in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                consts=consts,
+                values=(42, 99)
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(SD)
+
+    print(
+        f"[DEBUG] STORE_DEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "STORE_DEREF"
+        }
+
+    return {}
+
+
+def recover_delete_deref(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "DELETE_DEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_DEREF",
+        "STORE_DEREF",
+        "RETURN_VALUE"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LD = opmap["LOAD_DEREF"]
+    SD = opmap["STORE_DEREF"]
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for DD in unknown:
+
+        tests = [
+            # Test 1: Delete x
+            (
+                [
+                    (DD, 0),
+                    (LD, 1),
+                    (RV, 0)
+                ],
+                (),
+                "99\n('<EMPTY>', 99)",
+                None
+            ),
+
+            # Test 2: Delete y
+            (
+                [
+                    (DD, 1),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (),
+                "42\n(42, '<EMPTY>')",
+                None
+            ),
+
+            # Test 3: Read deleted x
+            (
+                [
+                    (DD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (),
+                "",
+                "NameError: free variable 'x'"
+            ),
+
+            # Test 4: Read deleted y
+            (
+                [
+                    (DD, 1),
+                    (LD, 1),
+                    (RV, 0)
+                ],
+                (),
+                "",
+                "NameError: free variable 'y'"
+            ),
+
+            # Test 5: Delete and restore x
+            (
+                [
+                    (DD, 0),
+
+                    (LC, 0),
+                    (SD, 0),
+
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (123,),
+                "123\n(123, 99)",
+                None
+            ),
+
+            # Test 6: Delete an already empty cell
+            (
+                [
+                    (DD, 0),
+                    (DD, 0),
+
+                    (LC, 0),
+                    (RV, 0)
+                ],
+                (None,),
+                "",
+                "NameError: free variable 'x'"
+            )
+        ]
+
+        passed = True
+
+        for instrs, consts, expected_out, expected_err in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                consts=consts,
+                values=(42, 99)
+            )
+
+            if expected_err is None:
+
+                valid = (
+                    rc == 0
+                    and stdout.strip() == expected_out
+                    and not stderr.strip()
+                )
+
+            else:
+
+                last_error = (
+                    stderr.strip().splitlines()[-1]
+                    if stderr.strip()
+                    else ""
+                )
+
+                valid = (
+                    rc == 1
+                    and stdout.strip() == expected_out
+                    and last_error.startswith(expected_err)
+                )
+
+            if not valid:
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(DD)
+
+    print(
+        f"[DEBUG] DELETE_DEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "DELETE_DEREF"
+        }
+
+    return {}
+
+def recover_load_classderef(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "LOAD_CLASSDEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "PRINT_EXPR",
+        "RETURN_VALUE"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for LCD in unknown:
+
+        tests = [
+            # Test 1: Local x shadows cell x
+            (
+                0,
+                (42, 99),
+                {"x": 200},
+                "200"
+            ),
+
+            # Test 2: Local y shadows cell y
+            (
+                1,
+                (42, 99),
+                {"y": 400},
+                "400"
+            ),
+
+            # Test 3: No local x, fall back to cell
+            (
+                0,
+                (42, 99),
+                {},
+                "42"
+            ),
+
+            # Test 4: No local y, fall back to cell
+            (
+                1,
+                (42, 99),
+                {},
+                "99"
+            ),
+
+            # Test 5: Unrelated local variable
+            (
+                0,
+                (42, 99),
+                {"y": 500},
+                "42"
+            ),
+
+            # Test 6: Different local value type
+            (
+                0,
+                (42, 99),
+                {"x": "hello"},
+                "'hello'"
+            ),
+
+            # Test 7: Falsey local value still shadows cell
+            (
+                0,
+                (42, 99),
+                {"x": 0},
+                "0"
+            )
+        ]
+
+        passed = True
+
+        for arg, values, class_locals, expected in tests:
+
+            instrs = [
+                (LCD, arg),
+                (PE, 0),
+
+                (LC, 0),
+                (RV, 0)
+            ]
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                consts=(None,),
+                values=values,
+                class_locals=class_locals
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(LCD)
+
+    print(
+        f"[DEBUG] LOAD_CLASSDEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "LOAD_CLASSDEREF"
+        }
+
+    return {}
 # ---------------------------------------------------------------- diego stage
 
 def diego_stage(live, T, recovered):
 
     before = len(recovered)
 
+    # Fast local variables
     recovered.update(recover_fast_ops(live, T, recovered))
+    recovered.update(recover_delete_fast(live, T, recovered))
+
+    # Namespace variables
+    recovered.update(recover_namespace_loads(live, T, recovered))
+    recovered.update(recover_namespace_stores(live, T, recovered))
+    recovered.update(recover_delete_global(live, T, recovered))
+
+    # Object attributes
+    recovered.update(recover_load_attr(live, T, recovered))
+    recovered.update(recover_store_attr(live, T, recovered))
+    recovered.update(recover_delete_attr(live, T, recovered))
+
+    # Method invocation
+    recovered.update(recover_load_method(live, T, recovered))
+    recovered.update(recover_call_method(live, T, recovered))
+
+    # Function creation and execution
+    recovered.update(recover_return_value(live, T, recovered))
+    recovered.update(recover_call_function_kw(live, T, recovered))
+    recovered.update(recover_make_function(live, T, recovered))
+
+    # Closure variables
+    recovered.update(recover_load_deref(live, T, recovered))
+    recovered.update(recover_load_closure(live, T, recovered))
+    recovered.update(recover_store_deref(live, T, recovered))
+    recovered.update(recover_delete_deref(live, T, recovered))
+    recovered.update(recover_load_classderef(live, T, recovered))
 
     print(f"[diego stage] {len(recovered) - before} more identified")
 
