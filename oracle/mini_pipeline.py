@@ -222,6 +222,120 @@ else:
     finally:
         os.unlink(path)
 
+def run_closure(
+    instrs,
+    consts=(None,),
+    values=(42, 99),
+    freevars=("x", "y"),
+    class_locals=None
+):
+
+    flags = 0x03 if class_locals is None else 0
+
+    code = make_code(
+        instrs,
+        consts=consts,
+        flags=flags,
+        freevars=freevars
+    )
+
+    path = os.path.join(
+        TMP,
+        f"closure_{time.perf_counter_ns()}_{os.getpid()}.pyc"
+    )
+
+    with open(path, "wb") as f:
+        f.write(TARGET_HDR + marshal.dumps(code))
+
+    wrapper = """
+import sys
+import json
+import marshal
+import types
+
+with open(sys.argv[1], "rb") as f:
+    f.read(16)
+    code = marshal.load(f)
+
+values = json.loads(sys.argv[2])
+class_locals = json.loads(sys.argv[3])
+
+cells = tuple(
+    types.CellType(value)
+    for value in values
+)
+
+func = types.FunctionType(
+    code,
+    {"__name__": "__probe__"},
+    closure=cells
+)
+
+def inspect_cell(cell):
+    try:
+        return cell.cell_contents
+    except ValueError:
+        return "<EMPTY>"
+
+if class_locals is None:
+
+    result = func()
+
+    if isinstance(result, types.CellType):
+        result = ("cell", inspect_cell(result))
+
+    print(repr(result))
+
+    print(repr(tuple(
+        inspect_cell(cell)
+        for cell in cells
+    )))
+
+else:
+
+    class ProbeMeta(type):
+
+        @classmethod
+        def __prepare__(mcls, name, bases):
+            return dict(class_locals)
+
+    __build_class__(
+        func,
+        "ProbeClass",
+        metaclass=ProbeMeta
+    )
+"""
+
+    NPROBES[0] += 1
+
+    try:
+
+        result = subprocess.run(
+            [
+                TARGET,
+                "-I",
+                "-S",
+                "-c",
+                wrapper,
+                path,
+                json.dumps(values),
+                json.dumps(class_locals)
+            ],
+            capture_output=True,
+            timeout=2
+        )
+
+        return (
+            result.returncode,
+            result.stdout.decode(errors="replace"),
+            result.stderr.decode(errors="replace")
+        )
+
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "", ""
+
+    finally:
+        os.unlink(path)
 
 def signature(res):
     """Reduce a run to something comparable across interpreters."""
@@ -2232,10 +2346,621 @@ def recover_make_function(live, T, recovered):
         }
 
     return {}
-# ---------------------------------------------------------------- diego stage
 
-# ---------------------------------------------------------------- diego stage
+def recover_load_deref(live, T, recovered):
 
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "LOAD_DEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "RETURN_VALUE",
+        "PRINT_EXPR"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    RV = opmap["RETURN_VALUE"]
+    PE = opmap["PRINT_EXPR"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for LD in unknown:
+
+        tests = [
+            # Test 1: Read cell x
+            (
+                [(LD, 0), (RV, 0)],
+                (42, 99),
+                "42\n(42, 99)"
+            ),
+
+            # Test 2: Read cell y
+            (
+                [(LD, 1), (RV, 0)],
+                (42, 99),
+                "99\n(42, 99)"
+            ),
+
+            # Test 3: Different cell contents
+            (
+                [(LD, 0), (RV, 0)],
+                ("hello", "world"),
+                "'hello'\n('hello', 'world')"
+            ),
+
+            # Test 4: Cell containing None
+            (
+                [(LD, 0), (RV, 0)],
+                (None, 99),
+                "None\n(None, 99)"
+            )
+        ]
+
+        passed = True
+
+        for instrs, values, expected in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                values=values
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if not passed:
+            continue
+
+        # Distinguish LOAD_DEREF from LOAD_CLASSDEREF.
+        #
+        # Cell x contains 42.
+        # Class namespace x contains 200.
+        #
+        # LOAD_DEREF must ignore the class namespace.
+
+        rc, stdout, stderr = run_closure(
+            [
+                (LD, 0),
+                (PE, 0),
+                (LC, 0),
+                (RV, 0)
+            ],
+            consts=(None,),
+            values=(42, 99),
+            class_locals={"x": 200}
+        )
+
+        if (
+            rc == 0
+            and stdout.strip() == "42"
+            and not stderr.strip()
+        ):
+            confirmed.append(LD)
+
+    print(
+        f"[DEBUG] LOAD_DEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "LOAD_DEREF"
+        }
+
+    return {}
+
+def recover_load_closure(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "LOAD_CLOSURE" in opmap:
+        return {}
+
+    if "RETURN_VALUE" not in opmap:
+        return {}
+
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for LCL in unknown:
+
+        tests = [
+            # Test 1: Return cell x itself
+            (
+                [(LCL, 0), (RV, 0)],
+                (42, 99),
+                "('cell', 42)\n(42, 99)"
+            ),
+
+            # Test 2: Return cell y itself
+            (
+                [(LCL, 1), (RV, 0)],
+                (42, 99),
+                "('cell', 99)\n(42, 99)"
+            ),
+
+            # Test 3: Different contents
+            (
+                [(LCL, 0), (RV, 0)],
+                ("hello", "world"),
+                "('cell', 'hello')\n('hello', 'world')"
+            ),
+
+            # Test 4: Cell containing None
+            (
+                [(LCL, 0), (RV, 0)],
+                (None, 99),
+                "('cell', None)\n(None, 99)"
+            )
+        ]
+
+        passed = True
+
+        for instrs, values, expected in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                values=values
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(LCL)
+
+    print(
+        f"[DEBUG] LOAD_CLOSURE confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "LOAD_CLOSURE"
+        }
+
+    return {}
+
+def recover_store_deref(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "STORE_DEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_DEREF",
+        "RETURN_VALUE"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LD = opmap["LOAD_DEREF"]
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for SD in unknown:
+
+        tests = [
+            # Test 1: Overwrite cell x
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (123,),
+                "123\n(123, 99)"
+            ),
+
+            # Test 2: Overwrite cell y
+            (
+                [
+                    (LC, 0),
+                    (SD, 1),
+                    (LD, 1),
+                    (RV, 0)
+                ],
+                (456,),
+                "456\n(42, 456)"
+            ),
+
+            # Test 3: Store a string
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                ("hello",),
+                "'hello'\n('hello', 99)"
+            ),
+
+            # Test 4: Repeated overwriting
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+
+                    (LC, 1),
+                    (SD, 0),
+
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (123, 456),
+                "456\n(456, 99)"
+            ),
+
+            # Test 5: Store None
+            (
+                [
+                    (LC, 0),
+                    (SD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (None,),
+                "None\n(None, 99)"
+            )
+        ]
+
+        passed = True
+
+        for instrs, consts, expected in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                consts=consts,
+                values=(42, 99)
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(SD)
+
+    print(
+        f"[DEBUG] STORE_DEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "STORE_DEREF"
+        }
+
+    return {}
+
+
+def recover_delete_deref(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "DELETE_DEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "LOAD_DEREF",
+        "STORE_DEREF",
+        "RETURN_VALUE"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    LD = opmap["LOAD_DEREF"]
+    SD = opmap["STORE_DEREF"]
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for DD in unknown:
+
+        tests = [
+            # Test 1: Delete x
+            (
+                [
+                    (DD, 0),
+                    (LD, 1),
+                    (RV, 0)
+                ],
+                (),
+                "99\n('<EMPTY>', 99)",
+                None
+            ),
+
+            # Test 2: Delete y
+            (
+                [
+                    (DD, 1),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (),
+                "42\n(42, '<EMPTY>')",
+                None
+            ),
+
+            # Test 3: Read deleted x
+            (
+                [
+                    (DD, 0),
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (),
+                "",
+                "NameError: free variable 'x'"
+            ),
+
+            # Test 4: Read deleted y
+            (
+                [
+                    (DD, 1),
+                    (LD, 1),
+                    (RV, 0)
+                ],
+                (),
+                "",
+                "NameError: free variable 'y'"
+            ),
+
+            # Test 5: Delete and restore x
+            (
+                [
+                    (DD, 0),
+
+                    (LC, 0),
+                    (SD, 0),
+
+                    (LD, 0),
+                    (RV, 0)
+                ],
+                (123,),
+                "123\n(123, 99)",
+                None
+            ),
+
+            # Test 6: Delete an already empty cell
+            (
+                [
+                    (DD, 0),
+                    (DD, 0),
+
+                    (LC, 0),
+                    (RV, 0)
+                ],
+                (None,),
+                "",
+                "NameError: free variable 'x'"
+            )
+        ]
+
+        passed = True
+
+        for instrs, consts, expected_out, expected_err in tests:
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                consts=consts,
+                values=(42, 99)
+            )
+
+            if expected_err is None:
+
+                valid = (
+                    rc == 0
+                    and stdout.strip() == expected_out
+                    and not stderr.strip()
+                )
+
+            else:
+
+                last_error = (
+                    stderr.strip().splitlines()[-1]
+                    if stderr.strip()
+                    else ""
+                )
+
+                valid = (
+                    rc == 1
+                    and stdout.strip() == expected_out
+                    and last_error.startswith(expected_err)
+                )
+
+            if not valid:
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(DD)
+
+    print(
+        f"[DEBUG] DELETE_DEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "DELETE_DEREF"
+        }
+
+    return {}
+
+def recover_load_classderef(live, T, recovered):
+
+    opmap = {name: v for v, name in recovered.items()}
+
+    if "LOAD_CLASSDEREF" in opmap:
+        return {}
+
+    required = (
+        "LOAD_CONST",
+        "PRINT_EXPR",
+        "RETURN_VALUE"
+    )
+
+    if not all(name in opmap for name in required):
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    PE = opmap["PRINT_EXPR"]
+    RV = opmap["RETURN_VALUE"]
+
+    unknown = [
+        v for v in live
+        if v not in recovered
+    ]
+
+    confirmed = []
+
+    for LCD in unknown:
+
+        tests = [
+            # Test 1: Local x shadows cell x
+            (
+                0,
+                (42, 99),
+                {"x": 200},
+                "200"
+            ),
+
+            # Test 2: Local y shadows cell y
+            (
+                1,
+                (42, 99),
+                {"y": 400},
+                "400"
+            ),
+
+            # Test 3: No local x, fall back to cell
+            (
+                0,
+                (42, 99),
+                {},
+                "42"
+            ),
+
+            # Test 4: No local y, fall back to cell
+            (
+                1,
+                (42, 99),
+                {},
+                "99"
+            ),
+
+            # Test 5: Unrelated local variable
+            (
+                0,
+                (42, 99),
+                {"y": 500},
+                "42"
+            ),
+
+            # Test 6: Different local value type
+            (
+                0,
+                (42, 99),
+                {"x": "hello"},
+                "'hello'"
+            ),
+
+            # Test 7: Falsey local value still shadows cell
+            (
+                0,
+                (42, 99),
+                {"x": 0},
+                "0"
+            )
+        ]
+
+        passed = True
+
+        for arg, values, class_locals, expected in tests:
+
+            instrs = [
+                (LCD, arg),
+                (PE, 0),
+
+                (LC, 0),
+                (RV, 0)
+            ]
+
+            rc, stdout, stderr = run_closure(
+                instrs,
+                consts=(None,),
+                values=values,
+                class_locals=class_locals
+            )
+
+            if not (
+                rc == 0
+                and stdout.strip() == expected
+                and not stderr.strip()
+            ):
+                passed = False
+                break
+
+        if passed:
+            confirmed.append(LCD)
+
+    print(
+        f"[DEBUG] LOAD_CLASSDEREF confirmed candidates: {confirmed}"
+    )
+
+    if len(confirmed) == 1:
+        return {
+            confirmed[0]: "LOAD_CLASSDEREF"
+        }
+
+    return {}
 # ---------------------------------------------------------------- diego stage
 
 def diego_stage(live, T, recovered):
@@ -2264,6 +2989,13 @@ def diego_stage(live, T, recovered):
     recovered.update(recover_return_value(live, T, recovered))
     recovered.update(recover_call_function_kw(live, T, recovered))
     recovered.update(recover_make_function(live, T, recovered))
+
+    # Closure variables
+    recovered.update(recover_load_deref(live, T, recovered))
+    recovered.update(recover_load_closure(live, T, recovered))
+    recovered.update(recover_store_deref(live, T, recovered))
+    recovered.update(recover_delete_deref(live, T, recovered))
+    recovered.update(recover_load_classderef(live, T, recovered))
 
     print(f"[diego stage] {len(recovered) - before} more identified")
 
