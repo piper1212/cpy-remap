@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import types
+import textwrap
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -104,6 +105,8 @@ FUNCTION_NAMES = (
     "defaults",      # 2
     "keyword_only"   # 3
 )
+
+GEN_START_REPORT = {}
 
 # ---------------------------------------------------------------- assembler + runner
 def make_code(
@@ -353,6 +356,49 @@ def signature(res):
 def pmap(fn, items):
     return list(POOL.map(fn, items))
 
+def test_yield_value():
+    wrapper = """
+def generator():
+    received = yield 42
+    yield received
+    return 123
+
+g = generator()
+
+print("YIELDED:", repr(next(g)))
+print("YIELDED:", repr(g.send(99)))
+
+try:
+    next(g)
+except StopIteration as exc:
+    print("RETURNED:", repr(exc.value))
+"""
+
+    result = subprocess.run(
+        [TARGET, "-I", "-S", "-c", wrapper],
+        capture_output=True,
+        timeout=2
+    )
+
+    stdout = result.stdout.decode(errors="replace")
+    stderr = result.stderr.decode(errors="replace")
+
+    expected = (
+        "YIELDED: 42\n"
+        "YIELDED: 99\n"
+        "RETURNED: 123"
+    )
+
+    passed = (
+        result.returncode == 0
+        and stdout.strip() == expected
+        and not stderr.strip()
+    )
+
+    print(f"[DEBUG] YIELD_VALUE semantics passed: {passed}")
+
+    return passed
+
 def confirm_return_value(LC, RV, T):
 
     code = make_code(
@@ -424,6 +470,148 @@ except StopIteration as exc:
 
     finally:
         os.unlink(path)
+
+def run_generator(instrs, consts, actions):
+    """Execute a hand-assembled Python 3.10 generator in the target process."""
+    code = make_code(instrs, consts=consts, flags=0x23)
+    fd, path = tempfile.mkstemp(prefix="yield_", suffix=".pyc", dir=TMP)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(TARGET_HDR + marshal.dumps(code))
+
+        wrapper = """
+        import json
+        import marshal
+        import sys
+        import types
+
+        with open(sys.argv[1], "rb") as f:
+            f.read(16)
+            code = marshal.load(f)
+
+        g = types.FunctionType(code, {})()
+        events = []
+        for action, value in json.loads(sys.argv[2]):
+            try:
+                result = next(g) if action == "next" else g.send(value)
+            except StopIteration as exc:
+                events.append(["returned", exc.value])
+            else:
+                events.append(["yielded", result])
+
+        g.close()
+        print(json.dumps(events))
+        """
+        NPROBES[0] += 1
+        try:
+            result = subprocess.run(
+                [TARGET, "-I", "-S", "-c", textwrap.dedent(wrapper), path,
+                 json.dumps(actions)],
+                capture_output=True,
+                timeout=2
+            )
+        except subprocess.TimeoutExpired:
+            return None
+
+        if result.returncode != 0 or result.stderr.strip():
+            print(
+                f"[DEBUG] Generator execution failed\n"
+                f"  return code: {result.returncode}\n"
+                f"  stdout: {result.stdout!r}\n"
+                f"  stderr: {result.stderr!r}"
+            )
+            return None
+        
+        try:
+            return json.loads(result.stdout)
+        except (ValueError, UnicodeDecodeError):
+            return None
+    finally:
+        os.unlink(path)
+
+def recover_gen_start_from_compiler(live, T, recovered):
+    """Read Python 3.10 compiler prologues without consulting opcode tables/truth."""
+    report = GEN_START_REPORT
+    script = r'''
+import json
+import sys
+import types
+
+source = """
+def probe_generator():
+    yield 42
+
+async def probe_coroutine():
+    return 42
+
+async def probe_async_generator():
+    yield 42
+"""
+module = compile(source, "<gen-start-compiler-probe>", "exec",
+                 dont_inherit=True, optimize=0)
+rows = []
+for code in module.co_consts:
+    if isinstance(code, types.CodeType):
+        rows.append({"name": code.co_name,
+                     "first": list(code.co_code[:2]),
+                     "flags": code.co_flags})
+print(json.dumps({"version": list(sys.version_info[:3]), "rows": rows}))
+'''
+    NPROBES[0] += 1
+    try:
+        result = subprocess.run([TARGET, "-I", "-S", "-c", script],
+                                capture_output=True, timeout=2)
+        if result.returncode != 0 or result.stderr.strip():
+            raise ValueError("target compiler subprocess failed")
+        evidence = json.loads(result.stdout)
+        if evidence["version"][:2] != [3, 10]:
+            raise ValueError("compiler evidence requires Python 3.10")
+        expected = {"probe_generator": (0, 0x20),
+                    "probe_coroutine": (1, 0x80),
+                    "probe_async_generator": (2, 0x200)}
+        rows = evidence["rows"]
+        if len(rows) != 3 or {row["name"] for row in rows} != set(expected):
+            raise ValueError("unexpected compiler probe functions")
+        opcodes = set()
+        for row in rows:
+            arg, flag = expected[row["name"]]
+            first = row["first"]
+            if (len(first) != 2 or first[1] != arg
+                    or row["flags"] & 0x2a0 != flag):
+                raise ValueError("unexpected function prologue or code flags")
+            opcodes.add(first[0])
+        if len(opcodes) != 1:
+            raise ValueError("compiler prologues disagree on GEN_START opcode")
+        candidate = opcodes.pop()
+        report["compiler_evidence"] = evidence
+        if candidate not in live or candidate == T:
+            raise ValueError("compiler opcode is absent from live candidates")
+        if candidate in recovered and recovered[candidate] != "GEN_START":
+            raise ValueError("compiler evidence conflicts with recovered mapping: "
+                             + repr(recovered[candidate]))
+
+        # Independently confirm the one-item stack consumption on the target.
+        opmap = {name: value for value, name in recovered.items()}
+        if not all(name in opmap for name in ("LOAD_CONST", "RETURN_VALUE")):
+            raise ValueError("missing LOAD_CONST/RETURN_VALUE prerequisites")
+        LC, RV = opmap["LOAD_CONST"], opmap["RETURN_VALUE"]
+        for arg in (0, 1, 2):
+            rc, out, err = run(
+                [(LC, 0), (LC, 1), (candidate, arg), (RV, 0), (T, 0)],
+                consts=("gen_start_sentinel", None), capture_return=True)
+            if rc != 0 or out.strip() != "'gen_start_sentinel'" or err.strip():
+                raise ValueError("compiler candidate failed stack-effect validation")
+    except (subprocess.TimeoutExpired, ValueError, UnicodeDecodeError,
+            KeyError, TypeError, IndexError) as exc:
+        report["compiler_error"] = str(exc)
+        print(f"[DEBUG] GEN_START compiler evidence rejected: {exc}")
+        return {}
+
+    report.update(status="verified_by_compiler", opcode=candidate,
+                  evidence_source="target compiler prologues + execution",
+                  ambiguity=None)
+    print(f"[DEBUG] GEN_START compiler-verified candidate: {candidate}")
+    return {candidate: "GEN_START"}
 
 # ---------------------------------------------------------------- stage 0: find traps
 def stage0():
@@ -2961,6 +3149,71 @@ def recover_load_classderef(live, T, recovered):
         }
 
     return {}
+
+def recover_yield_value(live, T, recovered):
+    opmap = {name: v for v, name in recovered.items()}
+    if "YIELD_VALUE" in opmap:
+        return {}
+    if not all(name in opmap for name in ("LOAD_CONST", "RETURN_VALUE")):
+        print("[DEBUG] YIELD_VALUE missing prerequisites")
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    RV = opmap["RETURN_VALUE"]
+    confirmed = []
+
+    for YV in live:
+        if YV in recovered:
+            continue
+
+        # On resume, YIELD_VALUE's expression result is pushed onto the
+        # stack: None for next(), or the argument supplied to send().
+        # RETURN_VALUE consumes that result, so STORE_FAST is unnecessary.
+        simple = [(LC, 0), (YV, 0), (RV, 0), (T, 0)]
+        tests = [
+            (simple, (42,),
+             [("next", None), ("next", None)],
+             [["yielded", 42], ["returned", None]]),
+            (simple, ("hello",),
+             [("next", None), ("send", 99)],
+             [["yielded", "hello"], ["returned", 99]]),
+            (simple, (None,),
+             [("next", None), ("send", "received")],
+             [["yielded", None], ["returned", "received"]]),
+            # Yield the sent value a second time, then return a distinct
+            # constant. The final next() also checks permanent exhaustion.
+            ([(LC, 0), (YV, 0), (YV, 0), (LC, 1), (RV, 0), (T, 0)],
+             (42, 123),
+             [("next", None), ("send", 99), ("next", None), ("next", None)],
+             [["yielded", 42], ["yielded", 99],
+              ["returned", 123], ["returned", None]])
+        ]
+
+        if all(run_generator(instrs, consts, actions) == expected
+               for instrs, consts, actions, expected in tests):
+            confirmed.append(YV)
+
+    print(f"[DEBUG] YIELD_VALUE confirmed candidates: {confirmed}")
+    if len(confirmed) == 1:
+        return {confirmed[0]: "YIELD_VALUE"}
+    return {}
+
+def recover_gen_start(live, T, recovered):
+    """Compiler-assisted GEN_START recovery for the target Python 3.10."""
+    GEN_START_REPORT.clear()
+    GEN_START_REPORT["status"] = "compiler_probe_started"
+    print("[DEBUG] GEN_START compiler recovery v2 started", flush=True)
+    existing = [v for v, name in recovered.items() if name == "GEN_START"]
+    if existing:
+        GEN_START_REPORT.update(status="already_recovered", opcode=existing[0])
+        return {}
+    result = recover_gen_start_from_compiler(live, T, recovered)
+    if not result:
+        GEN_START_REPORT["status"] = "compiler_probe_failed"
+        print("[DEBUG] GEN_START compiler recovery failed; see rejection above",
+              flush=True)
+    return result
+
 # ---------------------------------------------------------------- diego stage
 
 def diego_stage(live, T, recovered):
@@ -2996,6 +3249,10 @@ def diego_stage(live, T, recovered):
     recovered.update(recover_store_deref(live, T, recovered))
     recovered.update(recover_delete_deref(live, T, recovered))
     recovered.update(recover_load_classderef(live, T, recovered))
+
+    # Generator instructions
+    recovered.update(recover_yield_value(live, T, recovered))
+    recovered.update(recover_gen_start(live, T, recovered))
 
     print(f"[diego stage] {len(recovered) - before} more identified")
 
