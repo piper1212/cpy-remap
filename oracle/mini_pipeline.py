@@ -31,6 +31,8 @@ import types
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+import control_flow_instructions # for jump stage
+
 TARGET, TARGET_MAGIC = sys.argv[1], int(sys.argv[2])
 TRUTH = sys.argv[3] if len(sys.argv) > 3 else None
 REF = sys.executable  # this stock Python is also the reference interpreter
@@ -559,6 +561,9 @@ def main():
         found, ambiguous = stage3(live, LC, PE, T)
         recovered.update(found)
         print(f"[stage 3] {len(found)} more identified by signature matching; {len(ambiguous)} values in tie groups")
+        #debugging:
+        for v, cands in ambiguous.items():
+            print(f"  tie: {v} could be {cands}")
 
         # Cache intermediate results for development
         with open(CACHE_FILE, "w") as f:
@@ -567,6 +572,24 @@ def main():
                 "T": T,
                 "recovered": recovered
             }, f, indent=4)
+
+    # jump stage  
+    before = len(recovered)
+    #recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_jump_fingerprint, control_flow_instructions.JUMP_NAMES))
+    print(f"[jump stage] {len(recovered) - before} more identified")
+
+    # match stage
+    before = len(recovered)
+    #recovered.update(control_flow_instructions.run_match_stage(recovered, live, T, run, signature, pmap))
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_match_fingerprint, control_flow_instructions.MATCH_NAMES))
+    print(f"[match stage] {len(recovered) - before} more identified")
+
+    # dict stage
+    before = len(recovered)
+    #recovered.update(control_flow_instructions.run_dict_stage(recovered, live, T, run, signature, pmap))
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_dict_fingerprint, control_flow_instructions.DICT_NAMES))
+    print(f"[dict stage] {len(recovered) - before} more identified")
 
     diego_stage(live, T, recovered)
 
