@@ -46,9 +46,12 @@ CACHE_FILE = f"stage3_cache_{TARGET_MAGIC}.json"
 CANDIDATE_CACHE = f"diego_cache_{TARGET_MAGIC}.json"
 
 # ---------------------------------------------------------------- assembler + runner
-def make_code(instrs, consts=(None,), varnames=()):
+
+# assembles a list of (opcode, arg) pairs into a real Python code object: 2 bytes per instruction, plus the constants and variable-name tables
+def make_code(instrs, consts=(None,), varnames=(), names=()):
     raw = bytes(b for op, arg in instrs for b in (op, arg))
 
+    # types.CodeType() takes in bytecode and wraps it alongside metadata the Python VM needs to run it (like consts and varnames) to repackage into executable object
     return types.CodeType(
         0,                          # argcount
         0,                          # posonlyargcount
@@ -58,7 +61,7 @@ def make_code(instrs, consts=(None,), varnames=()):
         0,                          # flags
         raw,                        # bytecode
         tuple(consts),              # constant table
-        (),                         # names
+        tuple(names),                         # names
         tuple(varnames),            # local variable names
         "<probe>",                  # filename
         "<module>",                 # code object name
@@ -68,94 +71,160 @@ def make_code(instrs, consts=(None,), varnames=()):
         ()                          # cellvars
     )
 
-
-def run(instrs, consts=(None,), on="target", varnames=()):    
-    py, hdr = (TARGET, TARGET_HDR) if on == "target" else (REF, REF_HDR)
-    path = os.path.join(TMP, f"{time.perf_counter_ns()}_{os.getpid()}.pyc")
+# calls make_code, writes the result as a .pyc file, and executes it on the scrambled Python (on="target") or normal Python (on="ref"). Returns exit code, stdout and stderr, or "TIMEOUT" after 2 s
+def run(instrs, consts=(None,), on="target", varnames=(), names=()):    
+    # if on="target", makes the .pyc using scrambled Python
+    # if on="ref", makes the .pyc using stock Python
+    # instrs is the list of (opcode, arg) pairs
+    # onsts the constants table
+    # on says which interpreter to use
+    # varnames gives local variable names
+    py, hdr = (TARGET, TARGET_HDR) if on == "target" else (REF, REF_HDR) # picks the interpreter and its matching .pyc header
+    path = os.path.join(TMP, f"{time.perf_counter_ns()}_{os.getpid()}.pyc") # unique temporary .pyc file name
     with open(path, "wb") as f:
-        f.write(hdr + marshal.dumps(make_code(instrs, consts, varnames)))
+        f.write(hdr + marshal.dumps(make_code(instrs, consts, varnames, names))) # writes result of make_code as a .pyc file
     NPROBES[0] += 1
     try:
-        r = subprocess.run([py, "-I", "-S", path], capture_output=True, timeout=2)
-        return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+        r = subprocess.run([py, "-I", "-S", path], capture_output=True, timeout=2)  # starts a new Python process
+        return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace") # r.returncode: how the process exited. 0 means normal, 1 means Python error, negative means killed by crash signal
+                                                                                                  # r.stdout: what PRINT_EXPR printed. comes back as raw bytes, so decode() to turn into text
+                                                                                                  # r.stderr: error output (includes traps and the final error message)
     except subprocess.TimeoutExpired:
         return "TIMEOUT", "", ""
     finally:
         os.unlink(path)
 
-
+# takes in the run() output and creates a comparable tuple out of it (to compare between interpreters. if normal and scrambled Python behave same way, they will have equal tuples)
 def signature(res):
     """Reduce a run to something comparable across interpreters."""
-    rc, out, err = res
+    rc, out, err = res # returncode, stdout, stderr
     if rc == "TIMEOUT":
         return ("TIMEOUT",)
     if rc < 0:
         return ("CRASH",)
-    norm = lambda s: re.sub(r"0x[0-9a-f]+", "0x?", s.strip())
-    trap = re.findall(r"XXX lineno: (-?\d+), opcode: \d+", err)
-    last = norm(err.splitlines()[-1]) if err.strip() else ""
-    return (rc, norm(out), last, tuple(trap))
+    norm = lambda s: re.sub(r"0x[0-9a-f]+", "0x?", s.strip()) # strip whitespace and replace mem addresses with 0x? bc they'll change each time
+    trap = re.findall(r"XXX lineno: (-?\d+), opcode: \d+", err) # for every trap message in stderr get just the line number (ignores the opcode number bc that will be different on each interpreter. the line number shows where execution ended up)
+    last = norm(err.splitlines()[-1]) if err.strip() else "" # keep the final error message. example is SystemError: unknown opcode. which means it reached the trap normally
+    return (rc, norm(out), last, tuple(trap))   # rc - (1 means exited with error, which is normal when trap fires)
+                                                # norm(out)  - what PRINT_EXPR printed
+                                                # last - how the run gadget ended
+                                                # tuple(trap) - which line the trap fired on
 
-
+# POOL from earlier created pool of 8 worker threads. 
+# POOL.map(fn, items) hands the items to those 8 worker threads so that 8 things can run at once
 def pmap(fn, items):
     return list(POOL.map(fn, items))
 
 
 # ---------------------------------------------------------------- stage 0: find traps
+
+# stage0() finds which of the 256 possible byte values are real opcodes in scrambled Python and which are unused
+# One of the unused values found will be used as a trap that all the later tests will need 
 def stage0():
-    def probe(v):
-        _, _, err = run([(v, 0)])
-        return v, re.search(rf"XXX lineno: 1, opcode: {v}\b", err) is not None
+    def probe(v):# test one byte value v (single instruction)
+        _, _, err = run([(v, 0)]) # Keep just stderr. 
+                                    # for example, when CPython 3.10 hits a byte value that isn't a real opcode, it prints
+                                    # XXX lineno: (the line number), opcode: (the opcode number)
+                                    # SystemError: unknown opcode
+        return v, re.search(rf"XXX lineno: 1, opcode: {v}\b", err) is not None  # returns (v, True) if v is unused
+                                                                                # returns (v, False) if v is real opcode
     unused = sorted(v for v, u in pmap(probe, range(256)) if u)
     live = sorted(set(range(256)) - set(unused))
-    return unused, live
+    return unused, live # (set unused opcodes), (set used opcodes)
 
 
 # ---------------------------------------------------------------- stage 1: fall-through ops
-def stage1(live, T):
-    sled = [(T, 0)] * 4
 
+# stage1() finds which opcodes run fine on an empty stack. 
+# It runs each opcode alone followed by traps, and checks whether execution reaches the traps
+# stage2 will use the list returned to narrow down where LOAD_CONST is.
+def stage1(live, T):
+    # live: all 127 opcodes 
+    # T: trap
+    sled = [(T, 0)] * 4 # trap sled
     def probe(v):
         _, _, err = run([(v, 0)] + sled)
-        return v, bool(re.search(r"XXX lineno: 2, opcode", err))
-    return sorted(v for v, ok in pmap(probe, live) if ok)
+        return v, bool(re.search(r"XXX lineno: 2, opcode", err)) # check if execution moved onto the next instruction by checking if it hit the first trap
+                                                                 # means v ran but didn't jump and didn't crash
+                                                                 # So returns (v, True) for the instructions that fall through on an empty stack. LOAD_CONST is one of these instructions
+    return sorted(v for v, ok in pmap(probe, live) if ok) # return candidates for LOAD_CONST (should be 17)
 
 
 # ---------------------------------------------------------------- stage 2: output module
+
+# finds LOAD_CONST and PRINT_EXPR. These opcodes are needed for later tests
+# LOAD_CONST puts a value on the stack and PRINT_EXPR prints it, so we use them together to see what's happening inside interpreter
+# Try every pair of opcodes (with the first coming from the first 17 opcodes that fall through on an empty stack). The pair that prints the marker string must be LOAD_CONST and PRINT_EXPR
 def stage2(fall, live, T):
+    # fall: the 17 opcodes that fall through on an empty stack
+    # live: all 127 opcodes 
+    # T: trap
     pairs = [(f, c) for f in fall for c in live if c != f]
 
-    def probe(p):
-        f, c = p
-        _, out, _ = run([(f, 0), (c, 0), (T, 0), (T, 0)], consts=("c0_marker",))
-        return p, out.strip()
-    hits = [p for p, out in pmap(probe, pairs) if out == "'c0_marker'"]
+    def probe(pair):
+        first, second = pair
+        _, out, _ = run([(first, 0), (second, 0), (T, 0), (T, 0)], consts=("c0_marker",))
+        return out.strip() == "'c0_marker'"
+
+    # run every pair and keep the ones that printed the marker
+    results = pmap(probe, pairs) # run each pair and returns list of booleans (True if printed c0_marker)
+    hits = []
+    for pair, keep in zip(pairs, results): # zip() walks through the two lists side by side and gives one iteam from each at a time
+        if keep:
+            hits.append(pair)
+    #hits = [pair for pair, ok in zip(pairs, results) if ok]
+
     # confirm: the right pair prints whatever constant we give it
-    for f, c in hits:
-        _, out, _ = run([(f, 0), (c, 0), (T, 0)], consts=(12345,))
+    # just double check
+    for first, second in hits:
+        _, out, _ = run([(first, 0), (second, 0), (T, 0)], consts=(12345,))
         if out.strip() == "12345":
-            return f, c
+            return first, second
     raise SystemExit(f"stage 2: no LOAD_CONST/PRINT_EXPR pair found (candidates {hits})")
 
 
 # ---------------------------------------------------------------- stage 3: signature matching
 PAD = ["p0", "p1", "p2", "p3"]
+
+# (operands, num to print)
 TEMPLATES = {
     # name: (operand constants pushed before the hole, how many results to print)
-    "bin_values": ([13, 6], 1),        # distinct numeric result per arithmetic op
+    "bin_values": ([13, 6], 1),        # distinct numeric result per arithmetic op. [13, 6] is operands, the values to load right before the hole. and 1 is nprint, which is how many times to print afterwards
     "bin_errors": ([1, None], 1),      # TypeError text names the operator: '+' vs '+='
     "unary_str": (["s"], 1),           # 'bad operand type for unary -'
     "unary_int": ([5], 1),
     "stack_dump": (["a", "b", "c", "d"], 4),   # shows how the op rearranged the stack
 }
 
+"""
+template() example of BINARY_ADD (opcode 23)
+template(23 - BINARY_ADD, 100 - LOAD_CONST, 70 - PRINT_EXPR, 0 - Trap, operands - [13, 6] so load 13 and 6 before the hole, 1 - nprint print once)
+consts = PAD + operands = ["p0", "p1", "p2", "p3", 13, 6]
+instrs = [(100, 0), (100, 1), (100, 2), (100, 3), (100, 4), (100, 5)] LOAD_CONST each constant
+                                                                        0, 1, 2, 3, 4, 5 are the indexes. so these are the indexes of the values in const to push 
+                                                                        which are "p0", "p1", "p2", "p3", 13, 6.  so LOAD_CONST 0 pushes consts[0] which is p0
+        + [(23, 0)] (hole, 0) so BINARY_ADD
+        + [(70, 0)] * 1  so PRINT_EXPR once
+        + [(0, 0)] * 2 so 2 traps
+instrs and consts are returned. running that prints 19
+"""
 
+# builds the test program for stage3
 def template(hole, LC, PE, T, operands, nprint):
-    consts = PAD + operands
+    # hole: opcode number being tested
+    # LC: LOAD_CONST opcode number
+    # PE: PRINT_EXPR opcode number
+    # T: trap opcode number
+    # operands, nprint: one entry from TEMPLATES
+    consts = PAD + operands 
     instrs = [(LC, i) for i in range(len(consts))] + [(hole, 0)] + [(PE, 0)] * nprint + [(T, 0)] * 2
     return instrs, consts
 
 
+
+
+# Loop over the 5 templates, splitting each into operands and nprint
+# execute each. on ref Python if on="ref" and scrambled if on="target"
 def sig_vector(hole, LC, PE, T, on):
     signatures = []
 
@@ -187,6 +256,7 @@ def stage3(live, LC, PE, T):
     by_sig = defaultdict(list)
     for n, s in ref_sigs.items():
         by_sig[s].append(n)
+
     # target: every unknown live value in the hole
     unknown = [v for v in live if v not in (LC, PE)]
     tgt_sigs = dict(zip(unknown, pmap(lambda v: sig_vector(v, LC, PE, T, "target"), unknown)))
@@ -401,7 +471,9 @@ def main():
         print(f"[DEV MODE] Loaded {CACHE_FILE}")
 
     else:
-        unused, live = stage0()
+        # get set of unused and live opcodes
+        # get first element of unused to be used as trap. This will be used later bc it always gives SystemError: unknown opcode plus XXX lineno: N. This stops the program cleanly and reports where the execution was through the line number.
+        unused, live = stage0() 
         T = unused[0]
         print(f"[stage 0] {len(live)} live values, {len(unused)} unused; trap = {T}")
 
@@ -431,7 +503,7 @@ def main():
     before = len(recovered)
     #recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
     recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_jump_fingerprint, control_flow_instructions.JUMP_NAMES))
-    print(f"[jump stage] {len(recovered) - before} more identified")
+    print(f"[jump stage] {len(recovered) - before} more identified (we want 6)")
 
     # match stage
     before = len(recovered)
@@ -444,6 +516,27 @@ def main():
     #recovered.update(control_flow_instructions.run_dict_stage(recovered, live, T, run, signature, pmap))
     recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_dict_fingerprint, control_flow_instructions.DICT_NAMES))
     print(f"[dict stage] {len(recovered) - before} more identified")
+
+    # extended arg stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_extended_arg_fingerprint, control_flow_instructions.EXTENDED_ARG_NAMES))
+    print(f"[extended arg stage] {len(recovered) - before} more identified")
+
+    # rot_n stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_rot_n_fingerprint, control_flow_instructions.ROT_N_NAMES))
+    print(f"[rot_n stage] {len(recovered) - before} more identified")
+
+    # nop and setup annotations stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_nop_and_annotations_fingerprint, control_flow_instructions.NOP_AND_ANNOTATIONS_NAMES))
+    print(f"[nop and setup_annotations stage] {len(recovered) - before} more identified (wanting 2)")
+
+    # import_from stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_import_from_fingerprint, control_flow_instructions.IMPORT_FROM_NAMES))
+    print(f"[import_from stage] {len(recovered) - before} more identified (wanting 1)")
+
 
     diego_stage(live, T, recovered)
 

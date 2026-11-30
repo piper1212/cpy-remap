@@ -7,6 +7,8 @@ from collections import defaultdict
 
 # takes in recovered: {value: name} for known opcodes so far and returns {value: name} for the newly found ones
 def run_stage(recovered, live, T, run, signature, pmap, fingerprint_function, NAMES):
+    # fingerprint_function is gadget to use. each fingerprint_function is used same way sig_vector used in stage3()
+    # NAMES contains the only names this stage is allowed to claim.
 
     # get recovered scrambled opcodes
     known_names = set(recovered.values())  
@@ -19,7 +21,7 @@ def run_stage(recovered, live, T, run, signature, pmap, fingerprint_function, NA
 
     # get reference (normal Python)
     names = [n for n in stock.opmap if n not in known_names] # opcodes that haven't been uncovered yet
-    ref = dict(zip(names, pmap(lambda n: fingerprint_function(stock.opmap[n], sLC, sPE, sT, "ref", run, signature), names)))   # name's NORMAL number in the hole, on normal Python
+    ref = dict(zip(names, pmap(lambda n: fingerprint_function(stock.opmap[n], sLC, sPE, sT, "ref", run, signature, stock.opmap), names)))   # name's NORMAL number in the hole, on normal Python
     # ref contains name to fingerprint
     ref_fingerprint_to_opname = defaultdict(list)
     for name, fingerprint in ref.items():
@@ -28,12 +30,12 @@ def run_stage(recovered, live, T, run, signature, pmap, fingerprint_function, NA
     # get scrambled
     unknown = [v for v in live if v not in recovered] # scrambled numbers not identified yet
     target_opcode_to_fingerprint = dict(zip(unknown, pmap(                         
-        lambda v: fingerprint_function(v, LC, PE, T, "target", run, signature), unknown))) 
+        lambda v: fingerprint_function(v, LC, PE, T, "target", run, signature, name_to_opcode), unknown))) 
     
-    # find opcodes
+    # find opcodes by checking the signatures for each opcode gotten by running fingerprint_function() on ref python and on scrambled python
     found_opcode_to_opname = {}
     for opcode, fingerprint in target_opcode_to_fingerprint.items():
-        candidates = ref_fingerprint_to_opname.get(fingerprint, [])  #fingerprint_function added
+        candidates = ref_fingerprint_to_opname.get(fingerprint, [])  
         if len(candidates) == 1 and candidates[0] in NAMES:
             found_opcode_to_opname[opcode] = candidates[0]
     
@@ -86,19 +88,25 @@ if it landed on 9, PRINT_EXPR prints top of stack, then the trap at 10 reports l
 
 HOLE_AT = 5 # index of hole
 TARGET = 9 # absolute landing spot, holds PRINT_EXpR
-LENGTH = 24 # total instructions
+LENGTH = 24 # chosen padding amount
 JUMP_NAMES = ["JUMP_FORWARD", "JUMP_ABSOLUTE", "POP_JUMP_IF_TRUE",
               "POP_JUMP_IF_FALSE", "JUMP_IF_TRUE_OR_POP", "JUMP_IF_FALSE_OR_POP"]
 
 def build_jump_program(hole, cond, LC, PE, T):
     consts = ["p0", "p1", "p2", "p3", cond] # padding then True or False so it's on top of stack
+    # example ["p0", "p1", "p2", "p3", True]
     instrs = [(LC, i) for i in range(len(consts))] # LOAD_CONST the consts
+    # example [(100,0), (100,1), (100,2), (100,3), (100,4)]
     instrs.append((hole, TARGET)) # opcode being tested w/ arg 9
-    while len(instrs) < LENGTH: # (there's 24 instructions total to be found in this file) (eventually)
+    # example instrs.append((113, 9))
+    # gives [(100,0), (100,1), (100,2), (100,3), (100,4), (113, 9)]
+    while len(instrs) < LENGTH: # pad to 24
         instrs.append((PE, 0) if len(instrs) == TARGET else (T, 0)) # PRINT_EXPR at instruction 9 and trap elsewhere
     return instrs, consts 
+    # example [(100,0), (100,1), (100,2), (100,3), (100,4), (113, 9) + padding and trap], ["p0", "p1", "p2", "p3", True]
 
-def get_jump_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
+#name_to_opcode is now passed in. wll pass in stock.opmap for ref. for target, pass in current name_to_opcode which is current dict of discovered opcodes so far
+def get_jump_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
     # ref_or_target_str is "ref" for normal Python or "target" for scrambled Python
     return tuple(signature(run(*build_jump_program(hole, cond, LC, PE, T), on=ref_or_target_str)) for cond in (True, False))
     #run once with True as condition, once with False
@@ -137,7 +145,7 @@ def build_match_program(hole, subject, LC, PE, T):
     return instrs, consts
 
 
-def get_match_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
+def get_match_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
     return tuple(signature(run(*build_match_program(hole, subject, LC, PE, T), on=ref_or_target_str))
                  for subject in ({}, [1]))              # once with a dict, once with a list
 
@@ -162,7 +170,119 @@ def build_dict_program(hole, second, LC, PE, T):
     return instrs, consts
 
 
-def get_dict_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature):
+def get_dict_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
     return tuple(signature(run(*build_dict_program(hole, second, LC, PE, T), on=ref_or_target_str))
                  for second in ({"a": 2}, {"b": 2}))      # once with a duplicate key, once without
 
+"""
+EXTENDED_ARG
+prefix opcode used to pass args larger than 1 byte (greater than 255) to the instruction immediately after
+When Python VM sees EXTENDED_ARG, it takes its 1-byte arg, shifts it left by 8 bits, adn combines it w/ the arg of the next instruction
+Python can chain on multiple EXTENDED_ARG before an instruction depending on how many bytes are needed
+example:
+EXTENDED_ARG 1 -> 1 shifted left by 8 is 256
+LOAD_CONST 44 -> low byte 44. so (256 + 44 = 300)
+so LOAD_CONST 300
+"""
+
+EXTENDED_ARG_NAMES = ["EXTENDED_ARG"]
+
+
+def build_extended_arg_program(hole, LC, PE, T):
+    consts = ["p0", "p1", "p2", "p3"] + ["a"] * 297    # pad and filler so it goes to 301
+    consts[44] = "load_const_value"
+    consts[300] = "load_const_plus_extended_arg_value"
+    instrs = [(LC, i) for i in range(4)] #padding
+    instrs.append((hole, 1)) # to find EXTENDED_ARG. arg 1
+    instrs += [(LC, 44), (PE, 0), (PE, 0), (T, 0), (T, 0)]
+    return instrs, consts
+
+def get_extended_arg_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    return (signature(run(*build_extended_arg_program(hole, LC, PE, T), on=ref_or_target_str, varnames=("x", "y"))),)
+    #return tuple(signature(run(*build_dict_program(hole, second, LC, PE, T), on=ref_or_target_str))
+    #             for second in ({"a": 2}, {"b": 2}))      # once with a duplicate key, once without
+
+
+"""
+ROT_N takes the top item off the stack and moves it to position n, and the iteams above that posititon shift up by one
+
+"""
+
+ROT_N_NAMES = ["ROT_N"]
+
+def build_rot_n_program(hole, LC, PE, T):
+    consts = ["p0", "p1", "p2", "p3"] + ["a", "b", "c", "d", "e"] 
+    instrs = [(LC, i) for i in range(len(consts))] 
+    instrs.append((hole, 5)) # ROT_N 5
+    instrs += [(PE, 0),(PE, 0),(PE, 0),(PE, 0),(PE, 0), (T, 0), (T, 0)] # we loaded p0 - e. PE prints most recent so would print edcba if hadn't done rot_n but rot_n moves shit
+    # so if we have on stack (last to most recent) p0, p1, p2, p3, a, b, c, d, e. rot_n 5 does p0, p1, p2, p3, e, a, b, c, d (d moves down 5 spots including the first position so itself. then rest move up)
+    return instrs, consts
+
+def get_rot_n_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    return (signature(run(*build_rot_n_program(hole, LC, PE, T), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5"))),)
+    # fixed rot_n by adding 5 varnames (was colliding w/ STORE_FAST before)
+    # varnames is list of local varaible names for test program
+    # make_code uses it to decide how many local varaible slots the program gets
+    # there are some opcodes that use their argument as a local slot number like the _FAST ones. so need to have enough varnames for arguement to ensure correctness
+
+"""
+NOP, SETUP_ANNOTATIONS
+they look the same bc setup annotations only creates variable called __annotations__ it doesn't touch stack or print anything so appears like a NOP
+DELETE_NAME will let us see if SETUP_ANNOTATIONS ran bc DELETE_NAME 0 will delete variable whose name is names[0] so if i do names = ("__annotations__") it'll delete w/ no error and just go to trap. if it doesn't exist, will get NameError bc __annotations__ not defined.
+DELETE_NAME was already recovered in the mass unscrambling
+"""
+NOP_AND_ANNOTATIONS_NAMES = ["NOP", "SETUP_ANNOTATIONS"]
+
+def build_nop_and_annotations_program(hole, LC, PE, T, DN):
+    consts = ["p0", "p1", "p2", "p3"] + ["a", "b", "c", "d"] 
+    instrs = [(LC, i) for i in range(len(consts))] # push p0 p1 p2 p3 a b c d
+    instrs += [(DN, 0), (hole, 2)] # del annotations and opcode being tested. need to delete annotations in case it existed before, then setup annotations would add back so we can test
+    instrs += [(PE, 0),(PE, 0),(PE, 0),(PE, 0), (DN, 0), (T, 0), (T, 0)] # print d c b a to check stack is untouched. do del annotations again bc it will work only if the hole instruction recreated it meaning hole instruction is SETUP_ANNOTATIONS
+    return instrs, consts
+
+def get_nop_and_annotations_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    DN = name_to_opcode["DELETE_NAME"]
+    return (signature(run(*build_nop_and_annotations_program(hole, LC, PE, T, DN), on=ref_or_target_str, varnames=("x", "y", "x3"), names=("__annotations__",))),)
+    # fixed rot_n by adding 5 varnames (was colliding w/ STORE_FAST before)
+    # varnames is list of local varaible names for test program
+    # make_code uses it to decide how many local varaible slots the program gets
+    # there are some opcodes that use their argument as a local slot number like the _FAST ones. so need to have enough varnames for arguement to ensure correctness
+
+"""
+IMPORT_FROM
+IMPORT_FROM(namei) loads an attribute named co_names[namei] from the module currently on top of evaluation stack and pushes that attribute onto the stack w/out popping the module
+generated when executing (from module import item) statements
+before execution, imported module object is at TOS
+after, newly retrieved object at TOS and module after it
+
+IMPORT_NAME and IMPORT_FROM used together
+need to import attribute that isn't a built-in name so it doesn't tie w/ LOAD_NAME and LOAD_GLOBAL
+going to import sys.maxsize
+IMPORT_NAME (found in the mass unscrambling stage3) pops level and fromlist and pushes the module
+IMPORT_FROM n reads attribute names[n] from the module on top and pushes it. module stays on stack tho
+for what level and fromlist are:
+    __import__(name, globals=None, locals=None, fromlist=(), level=0)
+they are the two args IMPORT_NAME needs. level says whether it's an absolute or relative import. 0 means absolute, like import sys, so that is what we pushed below
+fromlist is the list of names in a from _ import _ statment. import sys uses None so None is pushed below
+names = ("sys", "maxsize")
+IMPORT_FROM 1 pushes sys.maxsize
+"""
+IMPORT_FROM_NAMES = ["IMPORT_FROM"]
+
+def build_import_from_program(hole, LC, PE, T, IN):
+    consts = ["p0", "p1", "p2", "p3", 0, None] #level=0, fromlist=None. (args needed for IMPORT_NAME on stack)
+    instrs = [(LC, i) for i in range(len(consts))] 
+    instrs += [(IN, 0), (hole, 1)] 
+    instrs += [(PE, 0),(PE, 0), (T, 0), (T, 0)] # will print top 2 on stack - this is the 9223372036854775807 (from printing sys.maxsize which IMPORT_FROM had pushed). then the second thing printed is module 'sys' from IMPORT_NAME
+    return instrs, consts
+
+def get_import_from_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    IN = name_to_opcode["IMPORT_NAME"]
+    return (signature(run(*build_import_from_program(hole, LC, PE, T, IN), on=ref_or_target_str, varnames=("x", "y", "x3"), names=("sys", "maxsize"))),)
+    
+
+"""
+FOR_ITER
+"""
+
+FOR_ITER_NAMES = ["FOR_ITER"]
