@@ -111,27 +111,29 @@ def make_code(
     consts=(None,),
     varnames=(),
     names=(),
-    flags=0
+    flags=0,
+    freevars=(),
+    cellvars=()
 ):
     raw = bytes(b for op, arg in instrs for b in (op, arg))
 
     return types.CodeType(
-        0,
-        0,
-        0,
-        len(varnames),
-        64,
-        flags,
-        raw,
-        tuple(consts),
-        tuple(names),
-        tuple(varnames),
-        "<probe>",
-        "<module>",
-        0,
-        bytes([2, 1]) * len(instrs),
-        (),
-        ()
+        0,                          # argcount
+        0,                          # posonlyargcount
+        0,                          # kwonlyargcount
+        len(varnames),              # nlocals
+        64,                         # stacksize
+        flags,                      # flags
+        raw,                        # bytecode
+        tuple(consts),              # constants
+        tuple(names),               # names
+        tuple(varnames),            # local variable names
+        "<probe>",                  # filename
+        "<module>",                 # code object name
+        0,                          # firstlineno
+        bytes([2, 1]) * len(instrs), # linetable
+        tuple(freevars),             # free variables
+        tuple(cellvars)              # cell variables
     )
 
 def run(
