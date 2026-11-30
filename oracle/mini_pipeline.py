@@ -106,28 +106,33 @@ FUNCTION_NAMES = (
 )
 
 # ---------------------------------------------------------------- assembler + runner
-def make_code(instrs, consts=(None,), varnames=(), names=()):
+def make_code(
+    instrs,
+    consts=(None,),
+    varnames=(),
+    names=(),
+    flags=0
+):
     raw = bytes(b for op, arg in instrs for b in (op, arg))
 
     return types.CodeType(
-        0,                          # argcount
-        0,                          # posonlyargcount
-        0,                          # kwonlyargcount
-        len(varnames),              # nlocals
-        64,                         # stacksize
-        0,                          # flags
-        raw,                        # bytecode
-        tuple(consts),              # constant table
-        tuple(names),               # names
-        tuple(varnames),            # local variable names
-        "<probe>",                  # filename
-        "<module>",                 # code object name
-        0,                          # firstlineno
-        bytes([2, 1]) * len(instrs), # linetable
-        (),                         # freevars
-        ()                          # cellvars
+        0,
+        0,
+        0,
+        len(varnames),
+        64,
+        flags,
+        raw,
+        tuple(consts),
+        tuple(names),
+        tuple(varnames),
+        "<probe>",
+        "<module>",
+        0,
+        bytes([2, 1]) * len(instrs),
+        (),
+        ()
     )
-
 
 def run(
     instrs,
@@ -232,6 +237,77 @@ def signature(res):
 def pmap(fn, items):
     return list(POOL.map(fn, items))
 
+def confirm_return_value(LC, RV, T):
+
+    code = make_code(
+        [
+            (LC, 0),
+            (RV, 0),
+            (T, 0)
+        ],
+        consts=(42,),
+        flags=0x20
+    )
+
+    path = os.path.join(
+        TMP,
+        f"generator_{time.perf_counter_ns()}_{os.getpid()}.pyc"
+    )
+
+    with open(path, "wb") as f:
+        f.write(TARGET_HDR + marshal.dumps(code))
+
+    wrapper = """
+import sys
+import marshal
+import types
+
+with open(sys.argv[1], "rb") as f:
+    f.read(16)
+    code = marshal.load(f)
+
+func = types.FunctionType(code, {})
+generator = func()
+
+try:
+    value = next(generator)
+    print("YIELDED:", repr(value))
+
+except StopIteration as exc:
+    print("RETURNED:", repr(exc.value))
+"""
+
+    NPROBES[0] += 1
+
+    try:
+
+        result = subprocess.run(
+            [TARGET, "-I", "-S", "-c", wrapper, path],
+            capture_output=True,
+            timeout=2
+        )
+
+        stdout = result.stdout.decode(errors="replace")
+        stderr = result.stderr.decode(errors="replace")
+
+        print(
+            f"[DEBUG] Generator test for {RV}: "
+            f"rc={result.returncode}, "
+            f"stdout={stdout.strip()!r}, "
+            f"stderr={stderr.strip()!r}"
+        )
+
+        return (
+            result.returncode == 0
+            and stdout.strip() == "RETURNED: 42"
+            and not stderr.strip()
+        )
+
+    except subprocess.TimeoutExpired:
+        return False
+
+    finally:
+        os.unlink(path)
 
 # ---------------------------------------------------------------- stage 0: find traps
 def stage0():
@@ -1793,8 +1869,9 @@ def recover_return_value(live, T, recovered):
                 break
 
         if passed:
-            confirmed.append(RV)
 
+            if confirm_return_value(LC, RV, T):
+                confirmed.append(RV)
     print(
         f"[DEBUG] RETURN_VALUE confirmed candidates: {confirmed}"
     )
