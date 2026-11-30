@@ -283,6 +283,33 @@ def get_import_from_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signatu
 
 """
 FOR_ITER
+FOR_ITER drives for loops by pulling the next item from an iterator at the top of the evaluation stack, pushing that item onto the stack if available, or popping the iterator and jumping forward when not
+top of stack is an iterator
+FOR_ITER asks for next item
+if next item exists:
+    pushes the item on top, leaves iterator below it and moves onto next instruction
+else (iterator empty):
+    pops iterator and jumps forward by its argument (relative jump out of loop)
+so need to check w/ both item exists and also w/ iterator empty
+
 """
 
 FOR_ITER_NAMES = ["FOR_ITER"]
+
+def build_for_iter_program(hole, items, LC, PE, T, IN, IF, CF):
+    consts = ["p0", "p1", "p2", "p3", 0, None, items] #level=0, fromlist=None. (args needed for IMPORT_NAME on stack). then items, the tuple to iterate
+    instrs = [(LC, i) for i in range(4)] #padding
+    instrs += [(LC, 4), (LC, 5), (IN, 0)] # push level=0. psuh fromlist=None. then do IMPORT_NAME names[0] which is builtins. so push module builtins. this is done bc GET_ITER not found yet. so need builtin function iter() to make an iterator for the stack
+    instrs.append((IF, 1)) # IMPORT_FROM 1 (loads attribute from the module sitting on top of stack and pushes that atribute onto stack. so this pushes builtins.iter which we need)
+    instrs += [(LC, 6), (CF, 1)] # push items. then do CALL_FUNCTION iter. so does iter(items). iterator on top of stack
+    instrs += [(hole, 5)] # opcode being tested, arg 5
+    instrs += [(PE, 0),(PE, 0)]
+    instrs += [(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0),(T, 0)]
+    return instrs, consts
+
+def get_for_iter_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    IN = name_to_opcode["IMPORT_NAME"]
+    IF = name_to_opcode["IMPORT_FROM"]
+    CF = name_to_opcode["CALL_FUNCTION"]
+    return tuple((signature(run(*build_for_iter_program(hole, items, LC, PE, T, IN, IF, CF), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5", "x6"), names=("builtins", "iter"))) for items in ((7, 8), ())))
+    
