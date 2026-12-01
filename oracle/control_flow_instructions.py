@@ -219,7 +219,7 @@ def build_rot_n_program(hole, LC, PE, T):
     return instrs, consts
 
 def get_rot_n_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
-    return (signature(run(*build_rot_n_program(hole, LC, PE, T), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5"))),)
+    return (signature(run(*build_rot_n_program(hole, LC, PE, T), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5", "x6"))),)
     # fixed rot_n by adding 5 varnames (was colliding w/ STORE_FAST before)
     # varnames is list of local varaible names for test program
     # make_code uses it to decide how many local varaible slots the program gets
@@ -312,4 +312,31 @@ def get_for_iter_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature,
     IF = name_to_opcode["IMPORT_FROM"]
     CF = name_to_opcode["CALL_FUNCTION"]
     return tuple((signature(run(*build_for_iter_program(hole, items, LC, PE, T, IN, IF, CF), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5", "x6"), names=("builtins", "iter"))) for items in ((7, 8), ())))
+    
+
+"""
+GET_ITER
+used at start of every loop
+GET_ITER - TypeError: 'coroutine' object is not iterable
+GET_YIELD_FROM_ITER - TypeError: cannot 'yield from' a coroutine object in a non-coroutine generator
+"""
+
+GET_ITER_NAMES = ["GET_ITER",  "GET_YIELD_FROM_ITER"]
+
+def build_get_iter_program(hole, LC, PE, T, IN, IF, CF):
+    consts = ["p0", "p1", "p2", "p3", 0, None, 0] 
+    instrs = [(LC, i) for i in range(4)] #padding
+    instrs += [(LC, 4), (LC, 5), (IN, 0)] # import asyncio
+    instrs.append((IF, 1)) # push asyncio.sleep
+    instrs += [(LC, 6), (CF, 1)] # sleep(0)
+    instrs += [(hole, 0)] # opcode being tested,
+    instrs += [(PE, 0)]
+    instrs += [(T, 0),(T, 0)]
+    return instrs, consts
+
+def get_get_iter_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    IN = name_to_opcode["IMPORT_NAME"]
+    IF = name_to_opcode["IMPORT_FROM"]
+    CF = name_to_opcode["CALL_FUNCTION"]
+    return tuple((signature(run(*build_get_iter_program(hole, LC, PE, T, IN, IF, CF), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5", "x6"), names=("asyncio", "sleep"))),))
     

@@ -542,6 +542,10 @@ def main():
     recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_for_iter_fingerprint, control_flow_instructions.FOR_ITER_NAMES))
     print(f"[for_iter stage] {len(recovered) - before} more identified (wanting 1)")
 
+    # get iter stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_get_iter_fingerprint, control_flow_instructions.GET_ITER_NAMES))
+    print(f"[get_iter stage] {len(recovered) - before} more identified (wanting 2)")
 
     diego_stage(live, T, recovered)
 
