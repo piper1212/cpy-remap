@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import types
+import textwrap
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -105,6 +106,265 @@ FUNCTION_NAMES = (
     "keyword_only"   # 3
 )
 
+GEN_START_REPORT = {}
+GET_YIELD_FROM_ITER_REPORT = {}
+SETUP_ASYNC_WITH_REPORT = {}
+END_ASYNC_FOR_REPORT = {}
+
+_SETUP_ASYNC_WITH_PROBE = r'''
+import json
+import sys
+import types
+
+if sys.version_info[:2] != (3, 10):
+    raise RuntimeError('SETUP_ASYNC_WITH probe requires Python 3.10')
+opmap = json.loads(sys.argv[1])
+candidate = json.loads(sys.argv[2])
+namespace = {}
+exec(compile("""
+async def body(cm, fail, error):
+    async with cm as value:
+        cm.events.append(('body', value))
+        if fail:
+            raise error
+    return 'finished'
+""", '<setup-async-with-probe>', 'exec', dont_inherit=True, optimize=0), namespace)
+original = namespace['body'].__code__
+raw = original.co_code
+pattern = [opmap[n] for n in
+           ('BEFORE_ASYNC_WITH', 'GET_AWAITABLE', 'LOAD_CONST', 'YIELD_FROM')]
+slots = []
+for offset in range(0, len(raw) - 10, 2):
+    if [raw[offset + i * 2] for i in range(4)] == pattern:
+        const_index = raw[offset + 5]
+        if (raw[offset + 1] == raw[offset + 3] == raw[offset + 7] == 0
+                and const_index < len(original.co_consts)
+                and original.co_consts[const_index] is None
+                and raw[offset + 10] == opmap['STORE_FAST']):
+            slots.append(offset + 8)
+if len(slots) != 1:
+    raise RuntimeError('could not locate a unique async-with setup slot')
+slot = slots[0]
+compiler_opcode = raw[slot]
+if candidate is not None:
+    patched = bytearray(raw)
+    patched[slot] = candidate
+    code = original.replace(co_code=bytes(patched))
+else:
+    code = original
+body = types.FunctionType(code, namespace)
+
+class Tick:
+    def __init__(self, token):
+        self.token = token
+    def __await__(self):
+        yield self.token
+        return None
+
+class Manager:
+    def __init__(self, suppress, enter_error, exit_error, error):
+        self.suppress = suppress
+        self.enter_error = enter_error
+        self.exit_error = exit_error
+        self.error = error
+        self.events = []
+    async def __aenter__(self):
+        self.events.append(('enter',))
+        await Tick('enter_pause')
+        if self.enter_error:
+            raise self.error
+        return 'entered_value'
+    async def __aexit__(self, typ, value, tb):
+        self.events.append(('exit', typ.__name__ if typ else None,
+                            value is self.error, tb is not None))
+        await Tick('exit_pause')
+        if self.exit_error:
+            raise self.exit_error
+        return self.suppress
+
+def exercise(fail=False, suppress=False, enter_error=False, exit_error=False):
+    error = ValueError('body/entry marker')
+    exit_exc = LookupError('exit marker') if exit_error else None
+    cm = Manager(suppress, enter_error, exit_exc, error)
+    coro = body(cm, fail, error)
+    pauses = []
+    result = None
+    caught = None
+    try:
+        for _ in range(10):
+            try:
+                pauses.append(coro.send(None))
+            except StopIteration as exc:
+                result = exc.value
+                break
+        else:
+            raise RuntimeError('coroutine failed to terminate')
+    except BaseException as exc:
+        caught = exc
+    finally:
+        coro.close()
+
+    if enter_error:
+        return (cm.events == [('enter',)] and pauses == ['enter_pause']
+                and caught is error)
+    expected = [('enter',), ('body', 'entered_value'),
+                ('exit', 'ValueError' if fail else None, fail, fail)]
+    if exit_error:
+        completion = caught is exit_exc and (not fail or caught.__context__ is error)
+    elif fail and not suppress:
+        completion = caught is error
+    else:
+        completion = caught is None and result == 'finished'
+    return (cm.events == expected and pauses == ['enter_pause', 'exit_pause']
+            and completion)
+
+checks = {
+    'normal': exercise(),
+    'normal_truthy_exit': exercise(suppress=True),
+    'exception_propagated': exercise(fail=True),
+    'exception_suppressed': exercise(fail=True, suppress=True),
+    'entry_exception': exercise(enter_error=True),
+    'exit_exception': exercise(exit_error=True),
+    'exit_replaces_body_exception': exercise(fail=True, exit_error=True),
+}
+print(json.dumps({'compiler_opcode': compiler_opcode, 'slot': slot,
+                  'checks': checks}))
+'''
+
+_END_ASYNC_FOR_PROBE = r'''
+import json
+import sys
+import types
+
+if sys.version_info[:2] != (3, 10):
+    raise RuntimeError('END_ASYNC_FOR probe requires Python 3.10')
+opmap = json.loads(sys.argv[1])
+candidate = json.loads(sys.argv[2])
+namespace = {'sys': sys}
+exec(compile("""
+async def consume(source, events, marker, body_error):
+    seen = []
+    try:
+        raise marker
+    except LookupError:
+        async for value in source:
+            seen.append(value)
+            if body_error is not None:
+                raise body_error
+        else:
+            events.append('else')
+        restored = sys.exc_info()[1] is marker
+    clean = sys.exc_info() == (None, None, None)
+    try:
+        raise ValueError('after-loop')
+    except ValueError:
+        clean = clean and sys.exc_info()[1].args == ('after-loop',)
+    return seen, restored, clean, sys.exc_info() == (None, None, None)
+""", '<end-async-for-probe>', 'exec', dont_inherit=True, optimize=0), namespace)
+original = namespace['consume'].__code__
+raw = original.co_code
+slots = []
+# A Python 3.10 async-for loop guards GET_ANEXT/LOAD_CONST/YIELD_FROM
+# with SETUP_FINALLY. Its relative handler target is END_ASYNC_FOR.
+# Locate the guard structurally; SETUP_FINALLY need not be recovered.
+for offset in range(2, len(raw) - 4, 2):
+    if (raw[offset] == opmap['GET_ANEXT']
+            and raw[offset + 2] == opmap['LOAD_CONST']
+            and raw[offset + 4] == opmap['YIELD_FROM']
+            and raw[offset + 1] == raw[offset + 5] == 0):
+        const_index = raw[offset + 3]
+        slot = offset + 2 * raw[offset - 1]
+        if (const_index < len(original.co_consts)
+                and original.co_consts[const_index] is None
+                and 2 <= slot < len(raw) - 1
+                and raw[slot + 1] == 0
+                and raw[slot - 2] == opmap['JUMP_ABSOLUTE']
+                and raw[slot - 1] * 2 == offset - 2):
+            slots.append(slot)
+if len(slots) != 1 or sum(raw[i] == opmap['GET_AITER']
+                          for i in range(0, len(raw), 2)) != 1:
+    raise RuntimeError('could not locate a unique async-for cleanup slot')
+slot = slots[0]
+compiler_opcode = raw[slot]
+patched = bytearray(raw)
+if candidate is not None:
+    patched[slot] = candidate
+consume = types.FunctionType(original.replace(co_code=bytes(patched)), namespace)
+
+class Pause:
+    def __await__(self):
+        yield 'anext_pause'
+        return None
+
+class StopSubclass(StopAsyncIteration):
+    pass
+
+class AsyncIterator:
+    def __init__(self, values, terminal):
+        self.values = iter(values)
+        self.terminal = terminal
+        self.calls = 0
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        self.calls += 1
+        await Pause()
+        try:
+            value = next(self.values)
+        except StopIteration:
+            raise self.terminal
+        return value
+
+def exercise(values, terminal, body_error=None):
+    source = AsyncIterator(values, terminal)
+    events = []
+    coro = consume(source, events, LookupError('outer marker'), body_error)
+    caught = result = None
+    pauses = []
+    try:
+        for _ in range(20):
+            try:
+                pauses.append(coro.send(None))
+            except StopIteration as exc:
+                result = exc.value
+                break
+        else:
+            raise RuntimeError('probe failed to terminate')
+    except BaseException as exc:
+        caught = exc
+    finally:
+        coro.close()
+    normal = isinstance(terminal, StopAsyncIteration) and body_error is None
+    if body_error is not None:
+        valid = caught is body_error and events == [] and source.calls == 1
+    elif normal:
+        valid = (caught is None and events == ['else']
+                 and result == (list(values), True, True, True)
+                 and source.calls == len(values) + 1)
+    elif isinstance(terminal, StopIteration):
+        valid = (isinstance(caught, RuntimeError)
+                 and caught.__cause__ is terminal and events == [])
+    else:
+        valid = caught is terminal and events == []
+    return (valid and pauses == ['anext_pause'] * source.calls
+            and sys.exc_info() == (None, None, None))
+
+checks = {
+    'empty_exhaustion': exercise([], StopAsyncIteration()),
+    'multiple_values': exercise([10, 20, 30], StopAsyncIteration()),
+    'stop_async_iteration_value': exercise([42], StopAsyncIteration('done')),
+    'stop_async_iteration_subclass': exercise([7], StopSubclass()),
+    'value_error_propagated': exercise([1], ValueError('iteration marker')),
+    'base_exception_propagated': exercise([], BaseException('base marker')),
+    'stop_iteration_not_swallowed': exercise([], StopIteration('wrong stop')),
+    'body_exception_propagated': exercise([1, 2], StopAsyncIteration(),
+                                          ValueError('body marker')),
+    'body_stop_async_iteration_propagated': exercise([1], StopAsyncIteration(),
+                                                     StopAsyncIteration('body stop')),
+}
+print(json.dumps({'compiler_opcode': compiler_opcode, 'slot': slot,
+                  'checks': checks}))
+'''
 # ---------------------------------------------------------------- assembler + runner
 def make_code(
     instrs,
@@ -117,6 +377,7 @@ def make_code(
 ):
     raw = bytes(b for op, arg in instrs for b in (op, arg))
 
+    # types.CodeType() takes in bytecode and wraps it alongside metadata the Python VM needs to run it (like consts and varnames) to repackage into executable object
     return types.CodeType(
         0,                          # argcount
         0,                          # posonlyargcount
@@ -214,6 +475,9 @@ else:
             r.returncode,
             r.stdout.decode(errors="replace"),
             r.stderr.decode(errors="replace")
+          # r.returncode: how the process exited. 0 means normal, 1 means Python error, negative means killed by crash signal
+          # r.stdout: what PRINT_EXPR printed. comes back as raw bytes, so decode() to turn into text
+          # r.stderr: error output (includes traps and the final error message)
         )
 
     except subprocess.TimeoutExpired:
@@ -337,21 +601,69 @@ else:
     finally:
         os.unlink(path)
 
+# takes in the run() output and creates a comparable tuple out of it (to compare between interpreters. if normal and scrambled Python behave same way, they will have equal tuples)
 def signature(res):
     """Reduce a run to something comparable across interpreters."""
-    rc, out, err = res
+    rc, out, err = res # returncode, stdout, stderr
     if rc == "TIMEOUT":
         return ("TIMEOUT",)
     if rc < 0:
         return ("CRASH",)
-    norm = lambda s: re.sub(r"0x[0-9a-f]+", "0x?", s.strip())
-    trap = re.findall(r"XXX lineno: (-?\d+), opcode: \d+", err)
-    last = norm(err.splitlines()[-1]) if err.strip() else ""
-    return (rc, norm(out), last, tuple(trap))
+    norm = lambda s: re.sub(r"0x[0-9a-f]+", "0x?", s.strip()) # strip whitespace and replace mem addresses with 0x? bc they'll change each time
+    trap = re.findall(r"XXX lineno: (-?\d+), opcode: \d+", err) # for every trap message in stderr get just the line number (ignores the opcode number bc that will be different on each interpreter. the line number shows where execution ended up)
+    last = norm(err.splitlines()[-1]) if err.strip() else "" # keep the final error message. example is SystemError: unknown opcode. which means it reached the trap normally
+    return (rc, norm(out), last, tuple(trap))   # rc - (1 means exited with error, which is normal when trap fires)
+                                                # norm(out)  - what PRINT_EXPR printed
+                                                # last - how the run gadget ended
+                                                # tuple(trap) - which line the trap fired on
 
-
+# POOL from earlier created pool of 8 worker threads. 
+# POOL.map(fn, items) hands the items to those 8 worker threads so that 8 things can run at once
 def pmap(fn, items):
     return list(POOL.map(fn, items))
+
+def test_yield_value():
+    wrapper = """
+def generator():
+    received = yield 42
+    yield received
+    return 123
+
+g = generator()
+
+print("YIELDED:", repr(next(g)))
+print("YIELDED:", repr(g.send(99)))
+
+try:
+    next(g)
+except StopIteration as exc:
+    print("RETURNED:", repr(exc.value))
+"""
+
+    result = subprocess.run(
+        [TARGET, "-I", "-S", "-c", wrapper],
+        capture_output=True,
+        timeout=2
+    )
+
+    stdout = result.stdout.decode(errors="replace")
+    stderr = result.stderr.decode(errors="replace")
+
+    expected = (
+        "YIELDED: 42\n"
+        "YIELDED: 99\n"
+        "RETURNED: 123"
+    )
+
+    passed = (
+        result.returncode == 0
+        and stdout.strip() == expected
+        and not stderr.strip()
+    )
+
+    print(f"[DEBUG] YIELD_VALUE semantics passed: {passed}")
+
+    return passed
 
 def confirm_return_value(LC, RV, T):
 
@@ -425,61 +737,438 @@ except StopIteration as exc:
     finally:
         os.unlink(path)
 
+def run_generator(instrs, consts, actions):
+    """Execute a hand-assembled Python 3.10 generator in the target process."""
+    code = make_code(instrs, consts=consts, flags=0x23)
+    fd, path = tempfile.mkstemp(prefix="yield_", suffix=".pyc", dir=TMP)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(TARGET_HDR + marshal.dumps(code))
+
+        wrapper = """
+        import json
+        import marshal
+        import sys
+        import types
+
+        with open(sys.argv[1], "rb") as f:
+            f.read(16)
+            code = marshal.load(f)
+
+        g = types.FunctionType(code, {})()
+        events = []
+        for action, value in json.loads(sys.argv[2]):
+            try:
+                result = next(g) if action == "next" else g.send(value)
+            except StopIteration as exc:
+                events.append(["returned", exc.value])
+            else:
+                events.append(["yielded", result])
+
+        g.close()
+        print(json.dumps(events))
+        """
+        NPROBES[0] += 1
+        try:
+            result = subprocess.run(
+                [TARGET, "-I", "-S", "-c", textwrap.dedent(wrapper), path,
+                 json.dumps(actions)],
+                capture_output=True,
+                timeout=2
+            )
+        except subprocess.TimeoutExpired:
+            return None
+
+        if result.returncode != 0 or result.stderr.strip():
+            # print(
+            #     f"[DEBUG] Generator execution failed\n"
+            #     f"  return code: {result.returncode}\n"
+            #     f"  stdout: {result.stdout!r}\n"
+            #     f"  stderr: {result.stderr!r}"
+            # )
+            return None
+        
+        try:
+            return json.loads(result.stdout)
+        except (ValueError, UnicodeDecodeError):
+            return None
+    finally:
+        os.unlink(path)
+
+def recover_gen_start_from_compiler(live, T, recovered):
+    """Read Python 3.10 compiler prologues without consulting opcode tables/truth."""
+    report = GEN_START_REPORT
+    script = r'''
+import json
+import sys
+import types
+
+source = """
+def probe_generator():
+    yield 42
+
+async def probe_coroutine():
+    return 42
+
+async def probe_async_generator():
+    yield 42
+"""
+module = compile(source, "<gen-start-compiler-probe>", "exec",
+                 dont_inherit=True, optimize=0)
+rows = []
+for code in module.co_consts:
+    if isinstance(code, types.CodeType):
+        rows.append({"name": code.co_name,
+                     "first": list(code.co_code[:2]),
+                     "flags": code.co_flags})
+print(json.dumps({"version": list(sys.version_info[:3]), "rows": rows}))
+'''
+    NPROBES[0] += 1
+    try:
+        result = subprocess.run([TARGET, "-I", "-S", "-c", script],
+                                capture_output=True, timeout=2)
+        if result.returncode != 0 or result.stderr.strip():
+            raise ValueError("target compiler subprocess failed")
+        evidence = json.loads(result.stdout)
+        if evidence["version"][:2] != [3, 10]:
+            raise ValueError("compiler evidence requires Python 3.10")
+        expected = {"probe_generator": (0, 0x20),
+                    "probe_coroutine": (1, 0x80),
+                    "probe_async_generator": (2, 0x200)}
+        rows = evidence["rows"]
+        if len(rows) != 3 or {row["name"] for row in rows} != set(expected):
+            raise ValueError("unexpected compiler probe functions")
+        opcodes = set()
+        for row in rows:
+            arg, flag = expected[row["name"]]
+            first = row["first"]
+            if (len(first) != 2 or first[1] != arg
+                    or row["flags"] & 0x2a0 != flag):
+                raise ValueError("unexpected function prologue or code flags")
+            opcodes.add(first[0])
+        if len(opcodes) != 1:
+            raise ValueError("compiler prologues disagree on GEN_START opcode")
+        candidate = opcodes.pop()
+        report["compiler_evidence"] = evidence
+        if candidate not in live or candidate == T:
+            raise ValueError("compiler opcode is absent from live candidates")
+        if candidate in recovered and recovered[candidate] != "GEN_START":
+            raise ValueError("compiler evidence conflicts with recovered mapping: "
+                             + repr(recovered[candidate]))
+
+        # Independently confirm the one-item stack consumption on the target.
+        opmap = {name: value for value, name in recovered.items()}
+        if not all(name in opmap for name in ("LOAD_CONST", "RETURN_VALUE")):
+            raise ValueError("missing LOAD_CONST/RETURN_VALUE prerequisites")
+        LC, RV = opmap["LOAD_CONST"], opmap["RETURN_VALUE"]
+        for arg in (0, 1, 2):
+            rc, out, err = run(
+                [(LC, 0), (LC, 1), (candidate, arg), (RV, 0), (T, 0)],
+                consts=("gen_start_sentinel", None), capture_return=True)
+            if rc != 0 or out.strip() != "'gen_start_sentinel'" or err.strip():
+                raise ValueError("compiler candidate failed stack-effect validation")
+    except (subprocess.TimeoutExpired, ValueError, UnicodeDecodeError,
+            KeyError, TypeError, IndexError) as exc:
+        report["compiler_error"] = str(exc)
+        print(f"[DEBUG] GEN_START compiler evidence rejected: {exc}")
+        return {}
+
+    report.update(status="verified_by_compiler", opcode=candidate,
+                  evidence_source="target compiler prologues + execution",
+                  ambiguity=None)
+    print(f"[DEBUG] GEN_START compiler-verified candidate: {candidate}")
+    return {candidate: "GEN_START"}
+
+def probe_get_yield_from_iter(candidate, T, opmap):
+    """Exercise candidate bytecode in an isolated target process (Python 3.10)."""
+    instrs = [(opmap['LOAD_GLOBAL'], 0), (candidate, 0),
+              (opmap['RETURN_VALUE'], 0), (T, 0)]
+    # CO_ITERABLE_COROUTINE permits a native coroutine as the operand.
+    # Omit CO_GENERATOR so these small test functions execute directly.
+    codes = tuple(make_code(instrs, names=('subject',), flags=flags)
+                  for flags in (0x03, 0x103))
+    fd, path = tempfile.mkstemp(prefix='yield_from_iter_', suffix='.pyc', dir=TMP)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(TARGET_HDR + marshal.dumps(codes))
+        wrapper = r'''
+import json
+import marshal
+import sys
+import types
+
+with open(sys.argv[1], 'rb') as f:
+    f.read(16)
+    normal, compatible = marshal.load(f)
+
+def apply(subject, allow_coroutine=False):
+    code = compatible if allow_coroutine else normal
+    return types.FunctionType(code, {'subject': subject})()
+
+checks = {}
+for label, subject, expected in (
+        ('list', [1, 2], [1, 2]),
+        ('tuple', (3, 4), [3, 4]),
+        ('string', 'ab', ['a', 'b'])):
+    result = apply(subject)
+    checks[label] = result is not subject and iter(result) is result and list(result) == expected
+
+it = iter([10, 20])
+result = apply(it)
+checks['iterator_identity'] = result is it and next(it) == 10
+
+class CountingIterator:
+    def __init__(self):
+        self.calls = 0
+    def __iter__(self):
+        self.calls += 1
+        return self
+    def __next__(self):
+        raise StopIteration
+
+it = CountingIterator()
+result = apply(it)
+checks['iterator_protocol'] = result is it and it.calls == 1
+
+class Iterable:
+    def __init__(self):
+        self.calls = 0
+    def __iter__(self):
+        self.calls += 1
+        return iter([7, 8])
+
+obj = Iterable()
+result = apply(obj)
+checks['custom_iterable'] = obj.calls == 1 and iter(result) is result and list(result) == [7, 8]
+
+def generator():
+    yield 42
+
+g = generator()
+try:
+    result = apply(g)
+    checks['generator_identity'] = result is g and next(g) == 42
+finally:
+    g.close()
+
+try:
+    apply(123)
+except TypeError as exc:
+    checks['non_iterable'] = str(exc) == "'int' object is not iterable"
+else:
+    checks['non_iterable'] = False
+
+async def coroutine():
+    return 42
+
+c = coroutine()
+try:
+    try:
+        apply(c)
+    except TypeError as exc:
+        checks['coroutine_rejected'] = str(exc) == (
+            "cannot 'yield from' a coroutine object in a non-coroutine generator")
+    else:
+        checks['coroutine_rejected'] = False
+    checks['coroutine_accepted_identity'] = apply(c, True) is c
+finally:
+    c.close()
+
+class AwaitableOnly:
+    def __await__(self):
+        return iter(())
+
+try:
+    apply(AwaitableOnly(), True)
+except TypeError:
+    checks['awaitable_not_iterable'] = True
+else:
+    checks['awaitable_not_iterable'] = False
+
+print(json.dumps(checks))
+'''
+        NPROBES[0] += 1
+        try:
+            result = subprocess.run([TARGET, '-I', '-S', '-c', wrapper, path],
+                                    capture_output=True, timeout=2)
+        except subprocess.TimeoutExpired:
+            return {'passed': False, 'reason': 'timeout'}
+        if result.returncode != 0 or result.stderr.strip():
+            return {'passed': False, 'returncode': result.returncode,
+                    'stderr': result.stderr.decode(errors='replace')[-2000:]}
+        try:
+            checks = json.loads(result.stdout)
+        except (ValueError, UnicodeDecodeError):
+            return {'passed': False, 'reason': 'invalid probe output'}
+        expected = {'list', 'tuple', 'string', 'iterator_identity',
+                    'iterator_protocol', 'custom_iterable', 'generator_identity',
+                    'non_iterable', 'coroutine_rejected',
+                    'coroutine_accepted_identity', 'awaitable_not_iterable'}
+        passed = (isinstance(checks, dict) and set(checks) == expected
+                  and all(value is True for value in checks.values()))
+        return {'passed': passed, 'checks': checks}
+    finally:
+        os.unlink(path)
+
+def probe_setup_async_with(candidate, opmap):
+    NPROBES[0] += 1
+    try:
+        result = subprocess.run(
+            [TARGET, '-I', '-S', '-c', _SETUP_ASYNC_WITH_PROBE,
+             json.dumps(opmap), json.dumps(candidate)],
+            capture_output=True, timeout=2)
+    except subprocess.TimeoutExpired:
+        return {'passed': False, 'reason': 'timeout'}
+    if result.returncode != 0 or result.stderr.strip():
+        return {'passed': False, 'returncode': result.returncode,
+                'stderr': result.stderr.decode(errors='replace')[-2000:]}
+    try:
+        evidence = json.loads(result.stdout)
+        checks = evidence['checks']
+        expected = {'normal', 'normal_truthy_exit', 'exception_propagated',
+                    'exception_suppressed', 'entry_exception', 'exit_exception',
+                    'exit_replaces_body_exception'}
+        passed = (isinstance(checks, dict) and set(checks) == expected
+                  and all(value is True for value in checks.values()))
+        return {'passed': passed, 'evidence': evidence}
+    except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+        return {'passed': False, 'reason': 'invalid probe output'}
+
+def probe_end_async_for(candidate, opmap):
+    NPROBES[0] += 1
+    try:
+        result = subprocess.run(
+            [TARGET, '-I', '-S', '-c', _END_ASYNC_FOR_PROBE,
+             json.dumps(opmap), json.dumps(candidate)],
+            capture_output=True, timeout=2)
+    except subprocess.TimeoutExpired:
+        return {'passed': False, 'reason': 'timeout'}
+    if result.returncode != 0 or result.stderr.strip():
+        return {'passed': False, 'returncode': result.returncode,
+                'stderr': result.stderr.decode(errors='replace')[-2000:]}
+    try:
+        evidence = json.loads(result.stdout)
+        checks = evidence['checks']
+        expected = {'empty_exhaustion', 'multiple_values',
+                    'stop_async_iteration_value', 'stop_async_iteration_subclass',
+                    'value_error_propagated', 'base_exception_propagated',
+                    'stop_iteration_not_swallowed', 'body_exception_propagated',
+                    'body_stop_async_iteration_propagated'}
+        passed = (isinstance(checks, dict) and set(checks) == expected
+                  and all(v is True for v in checks.values()))
+        return {'passed': passed, 'evidence': evidence}
+    except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+        return {'passed': False, 'reason': 'invalid probe output'}
+    
 # ---------------------------------------------------------------- stage 0: find traps
+
+# stage0() finds which of the 256 possible byte values are real opcodes in scrambled Python and which are unused
+# One of the unused values found will be used as a trap that all the later tests will need 
 def stage0():
-    def probe(v):
-        _, _, err = run([(v, 0)])
-        return v, re.search(rf"XXX lineno: 1, opcode: {v}\b", err) is not None
+    def probe(v):# test one byte value v (single instruction)
+        _, _, err = run([(v, 0)]) # Keep just stderr. 
+                                    # for example, when CPython 3.10 hits a byte value that isn't a real opcode, it prints
+                                    # XXX lineno: (the line number), opcode: (the opcode number)
+                                    # SystemError: unknown opcode
+        return v, re.search(rf"XXX lineno: 1, opcode: {v}\b", err) is not None  # returns (v, True) if v is unused
+                                                                                # returns (v, False) if v is real opcode
     unused = sorted(v for v, u in pmap(probe, range(256)) if u)
     live = sorted(set(range(256)) - set(unused))
-    return unused, live
+    return unused, live # (set unused opcodes), (set used opcodes)
 
 
 # ---------------------------------------------------------------- stage 1: fall-through ops
-def stage1(live, T):
-    sled = [(T, 0)] * 4
 
+# stage1() finds which opcodes run fine on an empty stack. 
+# It runs each opcode alone followed by traps, and checks whether execution reaches the traps
+# stage2 will use the list returned to narrow down where LOAD_CONST is.
+def stage1(live, T):
+    # live: all 127 opcodes 
+    # T: trap
+    sled = [(T, 0)] * 4 # trap sled
     def probe(v):
         _, _, err = run([(v, 0)] + sled)
-        return v, bool(re.search(r"XXX lineno: 2, opcode", err))
-    return sorted(v for v, ok in pmap(probe, live) if ok)
+        return v, bool(re.search(r"XXX lineno: 2, opcode", err)) # check if execution moved onto the next instruction by checking if it hit the first trap
+                                                                 # means v ran but didn't jump and didn't crash
+                                                                 # So returns (v, True) for the instructions that fall through on an empty stack. LOAD_CONST is one of these instructions
+    return sorted(v for v, ok in pmap(probe, live) if ok) # return candidates for LOAD_CONST (should be 17)
 
 
 # ---------------------------------------------------------------- stage 2: output module
+
+# finds LOAD_CONST and PRINT_EXPR. These opcodes are needed for later tests
+# LOAD_CONST puts a value on the stack and PRINT_EXPR prints it, so we use them together to see what's happening inside interpreter
+# Try every pair of opcodes (with the first coming from the first 17 opcodes that fall through on an empty stack). The pair that prints the marker string must be LOAD_CONST and PRINT_EXPR
 def stage2(fall, live, T):
+    # fall: the 17 opcodes that fall through on an empty stack
+    # live: all 127 opcodes 
+    # T: trap
     pairs = [(f, c) for f in fall for c in live if c != f]
 
-    def probe(p):
-        f, c = p
-        _, out, _ = run([(f, 0), (c, 0), (T, 0), (T, 0)], consts=("c0_marker",))
-        return p, out.strip()
-    hits = [p for p, out in pmap(probe, pairs) if out == "'c0_marker'"]
+    def probe(pair):
+        first, second = pair
+        _, out, _ = run([(first, 0), (second, 0), (T, 0), (T, 0)], consts=("c0_marker",))
+        return out.strip() == "'c0_marker'"
+
+    # run every pair and keep the ones that printed the marker
+    results = pmap(probe, pairs) # run each pair and returns list of booleans (True if printed c0_marker)
+    hits = []
+    for pair, keep in zip(pairs, results): # zip() walks through the two lists side by side and gives one iteam from each at a time
+        if keep:
+            hits.append(pair)
+    #hits = [pair for pair, ok in zip(pairs, results) if ok]
+
     # confirm: the right pair prints whatever constant we give it
-    for f, c in hits:
-        _, out, _ = run([(f, 0), (c, 0), (T, 0)], consts=(12345,))
+    # just double check
+    for first, second in hits:
+        _, out, _ = run([(first, 0), (second, 0), (T, 0)], consts=(12345,))
         if out.strip() == "12345":
-            return f, c
+            return first, second
     raise SystemExit(f"stage 2: no LOAD_CONST/PRINT_EXPR pair found (candidates {hits})")
 
 
 # ---------------------------------------------------------------- stage 3: signature matching
 PAD = ["p0", "p1", "p2", "p3"]
+
+# (operands, num to print)
 TEMPLATES = {
     # name: (operand constants pushed before the hole, how many results to print)
-    "bin_values": ([13, 6], 1),        # distinct numeric result per arithmetic op
+    "bin_values": ([13, 6], 1),        # distinct numeric result per arithmetic op. [13, 6] is operands, the values to load right before the hole. and 1 is nprint, which is how many times to print afterwards
     "bin_errors": ([1, None], 1),      # TypeError text names the operator: '+' vs '+='
     "unary_str": (["s"], 1),           # 'bad operand type for unary -'
     "unary_int": ([5], 1),
     "stack_dump": (["a", "b", "c", "d"], 4),   # shows how the op rearranged the stack
 }
 
+"""
+template() example of BINARY_ADD (opcode 23)
+template(23 - BINARY_ADD, 100 - LOAD_CONST, 70 - PRINT_EXPR, 0 - Trap, operands - [13, 6] so load 13 and 6 before the hole, 1 - nprint print once)
+consts = PAD + operands = ["p0", "p1", "p2", "p3", 13, 6]
+instrs = [(100, 0), (100, 1), (100, 2), (100, 3), (100, 4), (100, 5)] LOAD_CONST each constant
+                                                                        0, 1, 2, 3, 4, 5 are the indexes. so these are the indexes of the values in const to push 
+                                                                        which are "p0", "p1", "p2", "p3", 13, 6.  so LOAD_CONST 0 pushes consts[0] which is p0
+        + [(23, 0)] (hole, 0) so BINARY_ADD
+        + [(70, 0)] * 1  so PRINT_EXPR once
+        + [(0, 0)] * 2 so 2 traps
+instrs and consts are returned. running that prints 19
+"""
 
+# builds the test program for stage3
 def template(hole, LC, PE, T, operands, nprint):
-    consts = PAD + operands
+    # hole: opcode number being tested
+    # LC: LOAD_CONST opcode number
+    # PE: PRINT_EXPR opcode number
+    # T: trap opcode number
+    # operands, nprint: one entry from TEMPLATES
+    consts = PAD + operands 
     instrs = [(LC, i) for i in range(len(consts))] + [(hole, 0)] + [(PE, 0)] * nprint + [(T, 0)] * 2
     return instrs, consts
 
 
+
+
+# Loop over the 5 templates, splitting each into operands and nprint
+# execute each. on ref Python if on="ref" and scrambled if on="target"
 def sig_vector(hole, LC, PE, T, on):
     signatures = []
 
@@ -511,6 +1200,7 @@ def stage3(live, LC, PE, T):
     by_sig = defaultdict(list)
     for n, s in ref_sigs.items():
         by_sig[s].append(n)
+
     # target: every unknown live value in the hole
     unknown = [v for v in live if v not in (LC, PE)]
     tgt_sigs = dict(zip(unknown, pmap(lambda v: sig_vector(v, LC, PE, T, "target"), unknown)))
@@ -1972,14 +2662,14 @@ def recover_return_value(live, T, recovered):
 
             if not valid:
 
-                print(
-                    f"[DEBUG] RETURN_VALUE candidate {RV} "
-                    f"failed test {test_number}\n"
-                    f"  expected stdout: {expected!r}\n"
-                    f"  actual stdout:   {stdout!r}\n"
-                    f"  actual stderr:   {stderr!r}\n"
-                    f"  return code:     {rc}"
-                )
+                # print(
+                #     f"[DEBUG] RETURN_VALUE candidate {RV} "
+                #     f"failed test {test_number}\n"
+                #     f"  expected stdout: {expected!r}\n"
+                #     f"  actual stdout:   {stdout!r}\n"
+                #     f"  actual stderr:   {stderr!r}\n"
+                #     f"  return code:     {rc}"
+                # )
 
                 passed = False
                 break
@@ -2961,6 +3651,189 @@ def recover_load_classderef(live, T, recovered):
         }
 
     return {}
+
+def recover_yield_value(live, T, recovered):
+    opmap = {name: v for v, name in recovered.items()}
+    if "YIELD_VALUE" in opmap:
+        return {}
+    if not all(name in opmap for name in ("LOAD_CONST", "RETURN_VALUE")):
+        print("[DEBUG] YIELD_VALUE missing prerequisites")
+        return {}
+
+    LC = opmap["LOAD_CONST"]
+    RV = opmap["RETURN_VALUE"]
+    confirmed = []
+
+    for YV in live:
+        if YV in recovered:
+            continue
+
+        # On resume, YIELD_VALUE's expression result is pushed onto the
+        # stack: None for next(), or the argument supplied to send().
+        # RETURN_VALUE consumes that result, so STORE_FAST is unnecessary.
+        simple = [(LC, 0), (YV, 0), (RV, 0), (T, 0)]
+        tests = [
+            (simple, (42,),
+             [("next", None), ("next", None)],
+             [["yielded", 42], ["returned", None]]),
+            (simple, ("hello",),
+             [("next", None), ("send", 99)],
+             [["yielded", "hello"], ["returned", 99]]),
+            (simple, (None,),
+             [("next", None), ("send", "received")],
+             [["yielded", None], ["returned", "received"]]),
+            # Yield the sent value a second time, then return a distinct
+            # constant. The final next() also checks permanent exhaustion.
+            ([(LC, 0), (YV, 0), (YV, 0), (LC, 1), (RV, 0), (T, 0)],
+             (42, 123),
+             [("next", None), ("send", 99), ("next", None), ("next", None)],
+             [["yielded", 42], ["yielded", 99],
+              ["returned", 123], ["returned", None]])
+        ]
+
+        if all(run_generator(instrs, consts, actions) == expected
+               for instrs, consts, actions, expected in tests):
+            confirmed.append(YV)
+
+    print(f"[DEBUG] YIELD_VALUE confirmed candidates: {confirmed}")
+    if len(confirmed) == 1:
+        return {confirmed[0]: "YIELD_VALUE"}
+    return {}
+
+def recover_gen_start(live, T, recovered):
+    """Compiler-assisted GEN_START recovery for the target Python 3.10."""
+    GEN_START_REPORT.clear()
+    GEN_START_REPORT["status"] = "compiler_probe_started"
+    print("[DEBUG] GEN_START compiler recovery v2 started", flush=True)
+    existing = [v for v, name in recovered.items() if name == "GEN_START"]
+    if existing:
+        GEN_START_REPORT.update(status="already_recovered", opcode=existing[0])
+        return {}
+    result = recover_gen_start_from_compiler(live, T, recovered)
+    if not result:
+        GEN_START_REPORT["status"] = "compiler_probe_failed"
+        print("[DEBUG] GEN_START compiler recovery failed; see rejection above",
+              flush=True)
+    return result
+
+def recover_get_yield_from_iter(live, T, recovered):
+    opname = 'GET_YIELD_FROM_ITER'
+    report = GET_YIELD_FROM_ITER_REPORT
+    report.clear()
+    if opname in recovered.values():
+        report['status'] = 'already_recovered'
+        return {}
+    opmap = {name: value for value, name in recovered.items()}
+    required = ('LOAD_GLOBAL', 'RETURN_VALUE')
+    missing = [name for name in required if name not in opmap]
+    if missing:
+        report.update(status='missing_prerequisites', missing=missing)
+        print(f'[DEBUG] {opname} missing prerequisites: {missing}')
+        return {}
+
+    outcomes = {}
+    for candidate in live:
+        if candidate not in recovered and candidate != T:
+            outcomes[candidate] = probe_get_yield_from_iter(candidate, T, opmap)
+    confirmed = [v for v, outcome in outcomes.items() if outcome['passed']]
+    report.update(outcomes=outcomes, confirmed=confirmed,
+                  status='verified' if len(confirmed) == 1 else 'unresolved')
+    print(f'[DEBUG] {opname} confirmed candidates: {confirmed}')
+    if len(confirmed) == 1:
+        return {confirmed[0]: opname}
+    return {}
+
+def recover_setup_async_with(live, T, recovered):
+    """Compiler-template-assisted recovery; no truth file or opcode-name tables."""
+    opname = 'SETUP_ASYNC_WITH'
+    report = SETUP_ASYNC_WITH_REPORT
+    report.clear()
+    if opname in recovered.values():
+        report['status'] = 'already_recovered'
+        return {}
+    opmap = {name: value for value, name in recovered.items()}
+    required = ('BEFORE_ASYNC_WITH', 'GET_AWAITABLE', 'LOAD_CONST',
+                'YIELD_FROM', 'STORE_FAST')
+    missing = [name for name in required if name not in opmap]
+    if missing:
+        report.update(status='missing_prerequisites', missing=missing)
+        print(f'[DEBUG] {opname} missing prerequisites: {missing}')
+        return {}
+
+    baseline = probe_setup_async_with(None, opmap)
+    report['baseline'] = baseline
+    if not baseline['passed']:
+        report['status'] = 'baseline_failed'
+        print(f'[DEBUG] {opname} template validation failed: {baseline}')
+        return {}
+
+    outcomes = {}
+    compiler_opcode = baseline['evidence']['compiler_opcode']
+    for candidate in live:
+        if candidate not in recovered and candidate != T:
+            outcomes[candidate] = probe_setup_async_with(candidate, opmap)
+    confirmed = [v for v, outcome in outcomes.items()
+                 if outcome['passed']
+                 and outcome['evidence']['compiler_opcode'] == compiler_opcode]
+    report.update(outcomes=outcomes, confirmed=confirmed,
+                  compiler_opcode=compiler_opcode,
+                  evidence_source='target compiler template + opcode substitution')
+    # Behavioral tests may also accept SETUP_FINALLY: both handlers push
+    # a finally block, but save different stack depths. The target compiler
+    # identifies which opcode is SETUP_ASYNC_WITH; require that opcode to
+    # pass the semantic tests, rather than requiring behavioral uniqueness.
+    report['behavioral_matches'] = confirmed
+    if compiler_opcode in confirmed:
+        report.update(status='verified', opcode=compiler_opcode,
+                      other_behavioral_matches=[v for v in confirmed
+                                                if v != compiler_opcode])
+        print(f'[DEBUG] {opname} compiler-verified candidate: {compiler_opcode}; '
+              f'behavioral matches: {confirmed}')
+        return {compiler_opcode: opname}
+    report['status'] = 'unresolved'
+    print(f'[DEBUG] {opname} unresolved candidates: {confirmed}; '
+          f'compiler slot opcode: {compiler_opcode}')
+    return {}
+
+def recover_end_async_for(live, T, recovered):
+    """Recover with target compiler structure and semantic substitution tests."""
+    opname = 'END_ASYNC_FOR'
+    report = END_ASYNC_FOR_REPORT
+    report.clear()
+    if opname in recovered.values():
+        report['status'] = 'already_recovered'
+        return {}
+    opmap = {name: value for value, name in recovered.items()}
+    required = ('GET_AITER', 'GET_ANEXT', 'LOAD_CONST', 'YIELD_FROM',
+                'JUMP_ABSOLUTE')
+    missing = [name for name in required if name not in opmap]
+    if missing:
+        report.update(status='missing_prerequisites', missing=missing)
+        print(f'[DEBUG] {opname} missing prerequisites: {missing}')
+        return {}
+    baseline = probe_end_async_for(None, opmap)
+    report['baseline'] = baseline
+    if not baseline['passed']:
+        report['status'] = 'baseline_failed'
+        print(f'[DEBUG] {opname} template validation failed: {baseline}')
+        return {}
+    compiler_opcode = baseline['evidence']['compiler_opcode']
+    outcomes = {candidate: probe_end_async_for(candidate, opmap)
+                for candidate in live if candidate not in recovered and candidate != T}
+    matches = [v for v, outcome in outcomes.items() if outcome['passed']
+               and outcome['evidence']['compiler_opcode'] == compiler_opcode]
+    report.update(outcomes=outcomes, behavioral_matches=matches,
+                  compiler_opcode=compiler_opcode,
+                  evidence_source='target compiler template + opcode substitution')
+    if compiler_opcode in matches:
+        report.update(status='verified', opcode=compiler_opcode)
+        print(f'[DEBUG] {opname} compiler-verified candidate: {compiler_opcode}; '
+              f'behavioral matches: {matches}')
+        return {compiler_opcode: opname}
+    report['status'] = 'unresolved'
+    print(f'[DEBUG] {opname} unresolved candidates: {matches}; '
+          f'compiler slot opcode: {compiler_opcode}')
+    return {}
 # ---------------------------------------------------------------- diego stage
 
 def diego_stage(live, T, recovered):
@@ -2997,6 +3870,14 @@ def diego_stage(live, T, recovered):
     recovered.update(recover_delete_deref(live, T, recovered))
     recovered.update(recover_load_classderef(live, T, recovered))
 
+    # Generator instructions
+    recovered.update(recover_yield_value(live, T, recovered))
+    recovered.update(recover_gen_start(live, T, recovered))
+    recovered.update(recover_get_yield_from_iter(live, T, recovered))
+    recovered.update(recover_setup_async_with(live, T, recovered))
+    recovered.update(recover_get_yield_from_iter(live, T, recovered))
+    recovered.update(recover_end_async_for(live, T, recovered))
+
     print(f"[diego stage] {len(recovered) - before} more identified")
 
 # ---------------------------------------------------------------- main
@@ -3014,7 +3895,9 @@ def main():
         print(f"[DEV MODE] Loaded {CACHE_FILE}")
 
     else:
-        unused, live = stage0()
+        # get set of unused and live opcodes
+        # get first element of unused to be used as trap. This will be used later bc it always gives SystemError: unknown opcode plus XXX lineno: N. This stops the program cleanly and reports where the execution was through the line number.
+        unused, live = stage0() 
         T = unused[0]
         print(f"[stage 0] {len(live)} live values, {len(unused)} unused; trap = {T}")
 
@@ -3044,7 +3927,7 @@ def main():
     before = len(recovered)
     #recovered.update(control_flow_instructions.run_control_flow_stage(recovered, live, T, run, signature, pmap))
     recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_jump_fingerprint, control_flow_instructions.JUMP_NAMES))
-    print(f"[jump stage] {len(recovered) - before} more identified")
+    print(f"[jump stage] {len(recovered) - before} more identified (we want 6)")
 
     # match stage
     before = len(recovered)
@@ -3057,6 +3940,36 @@ def main():
     #recovered.update(control_flow_instructions.run_dict_stage(recovered, live, T, run, signature, pmap))
     recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_dict_fingerprint, control_flow_instructions.DICT_NAMES))
     print(f"[dict stage] {len(recovered) - before} more identified")
+
+    # extended arg stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_extended_arg_fingerprint, control_flow_instructions.EXTENDED_ARG_NAMES))
+    print(f"[extended arg stage] {len(recovered) - before} more identified")
+
+    # rot_n stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_rot_n_fingerprint, control_flow_instructions.ROT_N_NAMES))
+    print(f"[rot_n stage] {len(recovered) - before} more identified")
+
+    # nop and setup annotations stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_nop_and_annotations_fingerprint, control_flow_instructions.NOP_AND_ANNOTATIONS_NAMES))
+    print(f"[nop and setup_annotations stage] {len(recovered) - before} more identified (wanting 2)")
+
+    # import_from stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_import_from_fingerprint, control_flow_instructions.IMPORT_FROM_NAMES))
+    print(f"[import_from stage] {len(recovered) - before} more identified (wanting 1)")
+
+    # for_iter stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_for_iter_fingerprint, control_flow_instructions.FOR_ITER_NAMES))
+    print(f"[for_iter stage] {len(recovered) - before} more identified (wanting 1)")
+
+    # get iter stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_get_iter_fingerprint, control_flow_instructions.GET_ITER_NAMES))
+    print(f"[get_iter stage] {len(recovered) - before} more identified (wanting 2)")
 
     diego_stage(live, T, recovered)
 

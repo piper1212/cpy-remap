@@ -1,2 +1,3 @@
 stage3_cache_*.json
-diego_cache_*.json
+diego_cache_*.json__pycache__/
+*_cache_*.json
