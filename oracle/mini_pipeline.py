@@ -110,6 +110,7 @@ GEN_START_REPORT = {}
 GET_YIELD_FROM_ITER_REPORT = {}
 SETUP_ASYNC_WITH_REPORT = {}
 END_ASYNC_FOR_REPORT = {}
+POP_TOP_REPORT = {}
 
 _SETUP_ASYNC_WITH_PROBE = r'''
 import json
@@ -3834,6 +3835,81 @@ def recover_end_async_for(live, T, recovered):
     print(f'[DEBUG] {opname} unresolved candidates: {matches}; '
           f'compiler slot opcode: {compiler_opcode}')
     return {}
+
+def recover_pop_top(live, T, recovered):
+    """Recover POP_TOP by observing preserved stack values and repeated pops."""
+    opname = 'POP_TOP'
+    report = POP_TOP_REPORT
+    report.clear()
+    if opname in recovered.values():
+        report['status'] = 'already_recovered'
+        return {}
+
+    opmap = {name: value for value, name in recovered.items()}
+    # GEN_START must already be independently identified: in an NDEBUG
+    # build it is indistinguishable from POP_TOP by these stack probes.
+    required = ('LOAD_CONST', 'PRINT_EXPR', 'RETURN_VALUE', 'GEN_START')
+    missing = [name for name in required if name not in opmap]
+    if missing:
+        report.update(status='missing_prerequisites', missing=missing)
+        print(f'[DEBUG] {opname} missing prerequisites: {missing}')
+        return {}
+    LC = opmap['LOAD_CONST']
+    PE = opmap['PRINT_EXPR']
+    RV = opmap['RETURN_VALUE']
+    report['excluded_gen_start'] = opmap['GEN_START']
+
+    # Stack bottom -> top. Remaining values are printed top -> bottom.
+    tests = [
+        ('one_pop', ('bottom', 42), 1),
+        ('preserve_order', ('first', 'second', 'discard'), 1),
+        ('pop_none', ('keep', None), 1),
+        ('pop_bytes', ('keep', b'bytes'), 1),
+        ('pop_tuple', ('keep', (1, 'two')), 1),
+        ('pop_list', ('keep', [1, 2]), 1),
+        ('pop_dict', ('keep', {'x': 42}), 1),
+        ('pop_bool', ('keep', False), 1),
+        ('pop_float', ('keep', 3.25), 1),
+        ('pop_complex', ('keep', 2 + 3j), 1),
+        ('two_pops', ('bottom', 'middle', 17, None), 2),
+        ('three_pops', ('bottom', 1, 'two', (3,)), 3),
+        ('empty_stack_then_reload', (42,), 1),
+    ]
+
+    def probe(candidate, operands, count):
+        remaining = operands[:-count]
+        instrs = ([(LC, i) for i in range(len(operands))]
+                  + [(candidate, 0)] * count
+                  + [(PE, 0)] * len(remaining)
+                  + [(LC, len(operands)), (RV, 0), (T, 0)])
+        rc, out, err = run(instrs, consts=tuple(operands) + (None,))
+        expected = ''.join(repr(value) + '\n' for value in reversed(remaining))
+        valid = rc == 0 and out == expected and not err.strip()
+        return valid, {'returncode': rc, 'stdout': out,
+                       'stderr': err[-2000:], 'expected_stdout': expected}
+
+    outcomes = {}
+    for candidate in live:
+        if candidate in recovered or candidate == T:
+            continue
+        passed = []
+        for label, operands, count in tests:
+            valid, evidence = probe(candidate, operands, count)
+            if not valid:
+                outcomes[candidate] = {'passed': False, 'passed_tests': passed,
+                                       'failed_test': label, 'evidence': evidence}
+                break
+            passed.append(label)
+        else:
+            outcomes[candidate] = {'passed': True, 'passed_tests': passed}
+
+    confirmed = [value for value, outcome in outcomes.items() if outcome['passed']]
+    report.update(outcomes=outcomes, confirmed=confirmed,
+                  status='verified' if len(confirmed) == 1 else 'unresolved')
+    print(f'[DEBUG] {opname} confirmed candidates: {confirmed}')
+    if len(confirmed) == 1:
+        return {confirmed[0]: opname}
+    return {}
 # ---------------------------------------------------------------- diego stage
 
 def diego_stage(live, T, recovered):
@@ -3877,6 +3953,7 @@ def diego_stage(live, T, recovered):
     recovered.update(recover_setup_async_with(live, T, recovered))
     recovered.update(recover_get_yield_from_iter(live, T, recovered))
     recovered.update(recover_end_async_for(live, T, recovered))
+    recovered.update(recover_pop_top(live, T, recovered))
 
     print(f"[diego stage] {len(recovered) - before} more identified")
 
