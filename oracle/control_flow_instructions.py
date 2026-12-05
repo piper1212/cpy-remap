@@ -340,3 +340,124 @@ def get_get_iter_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature,
     CF = name_to_opcode["CALL_FUNCTION"]
     return tuple((signature(run(*build_get_iter_program(hole, LC, PE, T, IN, IF, CF), on=ref_or_target_str, varnames=("x", "y", "x3", "x4", "x5", "x6"), names=("asyncio", "sleep"))),))
     
+
+# finger hurt here
+
+"""
+SETUP_FINALLY(delta) - start of a try: block. if an error happens later, jump forward delta to the handler.
+  on error: stack is cut back to its height at SETUP_FINALLY, 6 values pushed
+  (prev exc tb/value/type, then this exc tb/value/type, type on top), jump to handler
+the trap itself raises SystemError, so HOLE (arg 3) then trap -> error is caught -> handler at 6+3 = 9
+
+SETUP_ASYNC_WITH does the same but records the stack height 1 lower, so the cut also removes 'top'.
+it's still unknown when this stage runs, so we have to tell them apart:
+handler prints exc type, value, traceback (3 prints)
+then ROT_FOUR x3 brings the item under the remaining 3 exception values to the top, DUP_TOP + PRINT shows it,
+ROT_FOUR once more restores the order (4 rotations = back to start) so the exception cleanup doesn't crash
+  SETUP_FINALLY    -> that item is 'top'
+  SETUP_ASYNC_WITH -> 'top' was cut off -> that item is 'p3'
+only claim SETUP_FINALLY: diego's stage finds SETUP_ASYNC_WITH through the compiler
+"""
+
+SETUP_FINALLY_NAMES = ["SETUP_FINALLY"]
+
+
+def build_setup_finally_program(hole, LC, PE, T, R4, DT):
+    # R4 = ROT_FOUR, DT = DUP_TOP numbers for this interpreter
+    consts = ["p0", "p1", "p2", "p3", "top"]
+    instrs = [(LC, i) for i in range(5)]           # 0-4: push p0 p1 p2 p3 top
+    instrs.append((hole, 3))                       # 5: opcode being tested, handler at 6 + 3 = 9
+    instrs += [(T, 0)] * 3                         # 6-8: trap at 6 raises the error
+    instrs += [(PE, 0)] * 3                        # 9-11: handler prints exc type, value, traceback
+    instrs += [(R4, 0)] * 3                        # 12-14: bring the 4th item to the top
+    instrs += [(DT, 0), (PE, 0)]                   # 15-16: print a copy of it
+    instrs.append((R4, 0))                         # 17: restore order
+    instrs += [(T, 0)] * 4                         # 18-21: traps
+    return instrs, consts
+
+
+def get_setup_finally_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    R4 = name_to_opcode["ROT_FOUR"]
+    DT = name_to_opcode["DUP_TOP"]
+    return (signature(run(*build_setup_finally_program(hole, LC, PE, T, R4, DT), on=ref_or_target_str,
+                          varnames=("x", "y", "z", "w"))),)
+
+
+
+
+"""
+the last 4. all run AFTER diego_stage (POP_TOP's only twin, GEN_START, is found there)
+the exception ones use SETUP_FINALLY to set up a try block; the trap's SystemError is the error that gets caught
+"""
+
+# ---------------- POP_BLOCK: ends a try: block normally (removes the handler, no jump)
+# SETUP_FINALLY 4 (handler at 6+4=10) -> HOLE -> trap at 7
+#   POP_BLOCK: handler removed -> error NOT caught -> trap line 8, nothing printed
+#   anything else: error caught -> handler prints the exception
+POP_BLOCK_NAMES = ["POP_BLOCK"]
+
+def build_pop_block_program(hole, LC, PE, T, SF):
+    consts = ["p0", "p1", "p2", "p3", "top"]
+    instrs = [(LC, i) for i in range(5)]           # 0-4
+    instrs += [(SF, 4), (hole, 0)]                 # 5: try block, handler at 10. 6: opcode being tested
+    instrs += [(T, 0)] * 3                         # 7-9: trap at 7 raises
+    instrs += [(PE, 0)] * 3                        # 10-12: handler prints exc type, value, traceback
+    instrs += [(T, 0)] * 4
+    return instrs, consts
+
+def get_pop_block_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    SF = name_to_opcode["SETUP_FINALLY"]
+    return (signature(run(*build_pop_block_program(hole, LC, PE, T, SF), on=ref_or_target_str, varnames=("x",))),)
+
+
+# ---------------- POP_EXCEPT: ends an except: handler (removes handler block, restores prev exception, pops 3)
+# SETUP_FINALLY 3 -> trap (caught) -> handler at 9: PRINT x3 (this exc) -> HOLE -> PRINT
+#   POP_EXCEPT pops the 3 prev-exception values -> next print shows 'top'
+POP_EXCEPT_NAMES = ["POP_EXCEPT"]
+
+def build_pop_except_program(hole, LC, PE, T, SF):
+    consts = ["p0", "p1", "p2", "p3", "top"]
+    instrs = [(LC, i) for i in range(5)]           # 0-4
+    instrs.append((SF, 3))                         # 5: try block, handler at 9
+    instrs += [(T, 0)] * 3                         # 6-8: trap at 6 raises -> caught
+    instrs += [(PE, 0)] * 3                        # 9-11: print exc type, value, traceback
+    instrs += [(hole, 0), (PE, 0)]                 # 12: opcode being tested. 13: print what's on top now
+    instrs += [(T, 0)] * 4
+    return instrs, consts
+
+def get_pop_except_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    SF = name_to_opcode["SETUP_FINALLY"]
+    return (signature(run(*build_pop_except_program(hole, LC, PE, T, SF), on=ref_or_target_str, varnames=("x",))),)
+
+
+# ---------------- RERAISE: re-raises the exception on top of the stack (raise inside except/finally)
+# SETUP_FINALLY 3 -> trap (caught) -> handler at 9: HOLE -> PRINT
+#   RERAISE: raises the SystemError again immediately -> nothing printed, ends with the original error
+RERAISE_NAMES = ["RERAISE"]
+
+def build_reraise_program(hole, LC, PE, T, SF):
+    consts = ["p0", "p1", "p2", "p3", "top"]
+    instrs = [(LC, i) for i in range(5)]           # 0-4
+    instrs.append((SF, 3))                         # 5: try block, handler at 9
+    instrs += [(T, 0)] * 3                         # 6-8: trap at 6 raises -> caught
+    instrs += [(hole, 0), (PE, 0)]                 # 9: opcode being tested. 10: print
+    instrs += [(T, 0)] * 4
+    return instrs, consts
+
+def get_reraise_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    SF = name_to_opcode["SETUP_FINALLY"]
+    return (signature(run(*build_reraise_program(hole, LC, PE, T, SF), on=ref_or_target_str, varnames=("x",))),)
+
+
+# ---------------- POP_TOP: removes the top value
+# a b c d -> HOLE -> PRINT x3:  POP_TOP prints c b a (d is gone)
+POP_TOP_NAMES = ["POP_TOP"]
+
+def build_pop_top_program(hole, LC, PE, T):
+    consts = ["p0", "p1", "p2", "p3", "a", "b", "c", "d"]
+    instrs = [(LC, i) for i in range(len(consts))]   # push p0 p1 p2 p3 a b c d
+    instrs += [(hole, 0)] + [(PE, 0)] * 3 + [(T, 0)] * 2
+    return instrs, consts
+
+def get_pop_top_fingerprint(hole, LC, PE, T, ref_or_target_str, run, signature, name_to_opcode):
+    return (signature(run(*build_pop_top_program(hole, LC, PE, T), on=ref_or_target_str, varnames=("x",))),)
