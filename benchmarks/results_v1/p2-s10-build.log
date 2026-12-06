@@ -1,0 +1,16 @@
+source: /Users/woof/Documents/GitHub/cpython
+builds: /Users/woof/Documents/GitHub/builds
+Building p2-s10  (seed 10, p2, magic 3960)
+copy...           ok  (3s)
+scramble...       ok  (3s)
+configure...      ok  (69s)
+regen-opcode...   ok  (69s)
+regen-importlib...ok  (76s)
+make...           ok  (102s)
+install...        ok  (117s)
+check...          ok  (118s)
+
+Done: p2-s10 -> /Users/woof/Documents/GitHub/builds/p2-s10/bin/python3.10   (LOAD_CONST = 19 instead of 100)
+Answer key: /Users/woof/Documents/GitHub/cpy-remap/testbed/truth/p2-s10.json
+Recover it:
+  /Users/woof/Documents/GitHub/builds/ref/bin/python3.10 /Users/woof/Documents/GitHub/cpy-remap/oracle/mini_pipeline.py /Users/woof/Documents/GitHub/builds/p2-s10/bin/python3.10 3960 /Users/woof/Documents/GitHub/cpy-remap/testbed/truth/p2-s10.json

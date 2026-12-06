@@ -4048,7 +4048,27 @@ def main():
     recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, control_flow_instructions.get_get_iter_fingerprint, control_flow_instructions.GET_ITER_NAMES))
     print(f"[get_iter stage] {len(recovered) - before} more identified (wanting 2)")
 
+    # finger hurt here
+
+        # setup_finally stage
+    before = len(recovered)
+    recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap,
+        control_flow_instructions.get_setup_finally_fingerprint, control_flow_instructions.SETUP_FINALLY_NAMES))
+    print(f"[setup_finally stage] {len(recovered) - before} more identified (wanting 1)")
+
     diego_stage(live, T, recovered)
+
+
+    # last stages: need diego's results (GEN_START) and SETUP_FINALLY
+    for label, fp, names in [
+        ("pop_block",  control_flow_instructions.get_pop_block_fingerprint,  control_flow_instructions.POP_BLOCK_NAMES),
+        ("pop_except", control_flow_instructions.get_pop_except_fingerprint, control_flow_instructions.POP_EXCEPT_NAMES),
+        ("reraise",    control_flow_instructions.get_reraise_fingerprint,    control_flow_instructions.RERAISE_NAMES),
+        ("pop_top",    control_flow_instructions.get_pop_top_fingerprint,    control_flow_instructions.POP_TOP_NAMES),
+    ]:
+        before = len(recovered)
+        recovered.update(control_flow_instructions.run_stage(recovered, live, T, run, signature, pmap, fp, names))
+        print(f"[{label} stage] {len(recovered) - before} more identified (wanting 1)")
 
     print(f"done: {len(recovered)}/{len(live)} opcodes recovered, {NPROBES[0]} probes, {time.perf_counter()-t0:.1f}s")
 

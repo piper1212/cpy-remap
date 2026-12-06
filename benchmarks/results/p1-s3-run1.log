@@ -1,0 +1,46 @@
+Traceback (most recent call last):
+  File "/Users/woof/Documents/GitHub/builds/ref/lib/python3.10/concurrent/futures/_base.py", line 453, in result
+    self._condition.wait(timeout)
+  File "/Users/woof/Documents/GitHub/builds/ref/lib/python3.10/threading.py", line 320, in wait
+    waiter.acquire()
+KeyboardInterrupt
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/woof/Documents/GitHub/cpy-remap/oracle/mini_pipeline.py", line 4087, in <module>
+    main()
+  File "/Users/woof/Documents/GitHub/cpy-remap/oracle/mini_pipeline.py", line 3977, in main
+    unused, live = stage0() 
+  File "/Users/woof/Documents/GitHub/cpy-remap/oracle/mini_pipeline.py", line 1076, in stage0
+    unused = sorted(v for v, u in pmap(probe, range(256)) if u)
+  File "/Users/woof/Documents/GitHub/cpy-remap/oracle/mini_pipeline.py", line 624, in pmap
+    return list(POOL.map(fn, items))
+  File "/Users/woof/Documents/GitHub/builds/ref/lib/python3.10/concurrent/futures/_base.py", line 621, in result_iterator
+    yield _result_or_cancel(fs.pop())
+  File "/Users/woof/Documents/GitHub/builds/ref/lib/python3.10/concurrent/futures/_base.py", line 319, in _result_or_cancel
+    return fut.result(timeout)
+  File "/Users/woof/Documents/GitHub/builds/ref/lib/python3.10/concurrent/futures/_base.py", line 447, in result
+    with self._condition:
+  File "/Users/woof/Documents/GitHub/builds/ref/lib/python3.10/threading.py", line 268, in __exit__
+    return self._lock.__exit__(*args)
+KeyboardInterrupt
+time: command terminated abnormally
+       13.06 real         4.14 user         1.61 sys
+            26165248  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              293822  page reclaims
+                3904  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   2  signals received
+                 476  voluntary context switches
+               14912  involuntary context switches
+          2172810284  instructions retired
+          1578220982  cycles elapsed
+            18989632  peak memory footprint
