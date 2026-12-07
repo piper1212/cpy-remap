@@ -3951,7 +3951,6 @@ def diego_stage(live, T, recovered):
     recovered.update(recover_gen_start(live, T, recovered))
     recovered.update(recover_get_yield_from_iter(live, T, recovered))
     recovered.update(recover_setup_async_with(live, T, recovered))
-    recovered.update(recover_get_yield_from_iter(live, T, recovered))
     recovered.update(recover_end_async_for(live, T, recovered))
     recovered.update(recover_pop_top(live, T, recovered))
 
