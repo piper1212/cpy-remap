@@ -1,0 +1,16 @@
+{
+  "method": "pydecipher",
+  "profile": "p1",
+  "seed": 3,
+  "corpus": "100",
+  "draw": 1,
+  "n_files": 5052,
+  "status": "ok",
+  "seconds": 6.491,
+  "correct": 87,
+  "wrong": 0,
+  "missing": 40,
+  "guesses": 40,
+  "coverage": 68.5039,
+  "precision": 100.0
+}

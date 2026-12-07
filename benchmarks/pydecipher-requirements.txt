@@ -1,0 +1,19 @@
+asn1crypto==1.5.1
+certvalidator==0.11.1
+click==8.5.1
+mscerts==2026.11.17
+oscrypto @ git+https://github.com/wbond/oscrypto.git@76bfdcb7285d856c44f8d0fbafe0ecca1c6d2f8b
+Pebble==5.2.3
+pefile==2024.8.26
+pyasn1==0.4.8
+pyasn1_modules==0.4.1
+pycryptodome==4.7.0
+pydecipher==1.0.0
+python-magic==0.4.27
+signify==0.5.2
+six==1.17.0
+spark-parser==1.9.0
+textdistance==4.6.3
+typing_extensions==4.16.0
+uncompyle6==3.9.3
+xdis==6.1.8
