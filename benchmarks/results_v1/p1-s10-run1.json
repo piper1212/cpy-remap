@@ -1,0 +1,15 @@
+{
+  "profile": "p1",
+  "seed": 10,
+  "trial": 1,
+  "status": "ok",
+  "wall_seconds": 366.555,
+  "correct": 122,
+  "wrong": 0,
+  "missing": 5,
+  "coverage": 96.063,
+  "precision": 100.0,
+  "probes": 6268,
+  "pipeline_seconds": 366.4,
+  "peak_rss_bytes": 129744896
+}
